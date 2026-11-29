@@ -67,6 +67,7 @@ enum Cfg {
             return nil
         }
         let axApp = AXUIElementCreateApplication(dock.processIdentifier)
+        AXUIElementSetMessagingTimeout(axApp, 0.25)   // never wait long on a busy Dock (e.g. right after waking up)
         var childrenRef: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(axApp, kAXChildrenAttribute as CFString, &childrenRef)
         guard err == .success, let children = childrenRef as? [AXUIElement] else {
@@ -1313,6 +1314,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var pauseItem: NSMenuItem!
     var lightsItem: NSMenuItem!
     var amountItems: [NSMenuItem] = []
+    var userPaused = false          // paused from the menu (SpriteKit's own isPaused also changes on sleep, so we can't rely on it)
+    var sessionActive = true        // false while the screen is locked or another user is logged in
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let screen = NSScreen.screens.first else { return }
@@ -1351,22 +1354,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Stop rendering while the display sleeps or the screen is locked; otherwise SpriteKit
         // logs "no drawables available" because nothing is being shown.
         let ws = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification] {
             ws.addObserver(self, selector: #selector(suspendRendering), name: name, object: nil)
         }
-        for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
-            ws.addObserver(self, selector: #selector(resumeRendering), name: name, object: nil)
+        for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification] {
+            ws.addObserver(self, selector: #selector(wakeUp), name: name, object: nil)
         }
+        ws.addObserver(self, selector: #selector(sessionResigned), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        ws.addObserver(self, selector: #selector(sessionBecameActive), name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+
+        // Safety net: every 2 seconds, if the snow should be falling but rendering is still stopped
+        // (a missed wake-up notification, a display that came back differently...), start it again.
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.checkRendering() }
     }
+
+    var skView: SKView? { window.contentView as? SKView }
 
     @objc func suspendRendering() {
-        (window.contentView as? SKView)?.isPaused = true
+        skView?.isPaused = true
     }
 
-    @objc func resumeRendering() {
-        // Stay paused if the user paused snow from the menu
-        guard !scene.isPaused else { return }
-        (window.contentView as? SKView)?.isPaused = false
+    @objc func sessionResigned() {
+        sessionActive = false
+        suspendRendering()
+    }
+
+    @objc func sessionBecameActive() {
+        sessionActive = true
+        wakeUp()
+    }
+
+    /// Back from sleep or the lock screen: resume now, and once more a moment later,
+    /// because the displays are sometimes still being set up when the first notification arrives
+    @objc func wakeUp() {
+        resumeRendering()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.resumeRendering() }
+    }
+
+    func resumeRendering() {
+        // Stay paused if the user paused snow from the menu, or while the screen is locked
+        guard !userPaused, sessionActive, CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
+        screensChanged()                      // the screen may have changed while asleep (e.g. a monitor unplugged)
+        scene.lastT = 0                       // don't count the time asleep as one huge frame
+        scene.isPaused = false                // SpriteKit pauses the scene too when the view is paused
+        skView?.isPaused = false
+        window.orderFrontRegardless()
+    }
+
+    func checkRendering() {
+        guard let v = skView, v.isPaused || scene.isPaused else { return }
+        resumeRendering()
     }
 
     func setupMenu() {
@@ -1410,13 +1447,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func togglePause() {
-        scene.isPaused.toggle()
-        if scene.isPaused {
+        userPaused.toggle()
+        if userPaused {
+            scene.isPaused = true
+            skView?.isPaused = true
             window.orderOut(nil)
             pauseItem.title = "Resume Snow"
         } else {
-            window.orderFrontRegardless()
             pauseItem.title = "Pause Snow"
+            resumeRendering()
         }
     }
 
@@ -1455,7 +1494,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func screensChanged() {
         guard let screen = NSScreen.screens.first else { return }
-        window.setFrame(screen.frame, display: true)
+        if window.frame != screen.frame { window.setFrame(screen.frame, display: true) }
     }
 }
 
