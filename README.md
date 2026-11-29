@@ -10,7 +10,7 @@ Snow drifts down and settles on your windows, the Dock and the taskbar. Roll it 
 
 | | |
 |---|---|
-| **Mac** | [WinterIsComing-mac-v1.0.zip](https://github.com/yike-shi/WINTER_IS_COMING/releases/latest) · unzip, move it to Applications, open it |
+| **Mac** | [WinterIsComing-mac-v1.1.zip](https://github.com/yike-shi/WINTER_IS_COMING/releases/tag/v1.1) · unzip, move it to Applications, open it |
 | **Windows** (beta) | [WinterIsComing-windows-v0.1-beta.zip](https://github.com/yike-shi/WINTER_IS_COMING/releases/tag/windows-v0.1) · unzip, open `WinterIsComing.exe` |
 
 On the release page, grab the zip with the app's name (not the "Source code" ones).
