@@ -17,6 +17,7 @@ enum Cfg {
     static let groundPileMax: CGFloat = 34   // max snow height at the bottom of the screen
     static let gravity: CGFloat = 900        // gravity for snow sliding off
     static let pollInterval = 1.0 / 30.0     // how often window positions are checked (s)
+    static let windowCornerRadius: CGFloat = 12
     static let maxClumps = 900               // max number of falling snow clumps at once
     static let dockPileMax: CGFloat = 18     // max snow height on the Dock
     static let dockPad: CGFloat = 4          // extra width of the Dock pile on each side of the icon area
@@ -657,6 +658,7 @@ let layers: [Layer] = [
     var topY: CGFloat
     let width: CGFloat
     let maxH: CGFloat
+    let cornerRadius: CGFloat
     var h: [CGFloat]
     var caps: [CGFloat]          // max height per column, tapering at both ends so it looks rounded
     var occ: [Bool]              // whether this column is hidden behind a window in front
@@ -664,11 +666,12 @@ let layers: [Layer] = [
     let shade = SKShapeNode()
     var dirty = false
 
-    init(minX: CGFloat, topY: CGFloat, width: CGFloat, maxH: CGFloat, parent: SKNode) {
+    init(minX: CGFloat, topY: CGFloat, width: CGFloat, maxH: CGFloat, cornerRadius: CGFloat = 0, parent: SKNode) {
         self.minX = minX
         self.topY = topY
         self.width = width
         self.maxH = maxH
+        self.cornerRadius = min(cornerRadius, width / 2)
         let n = max(1, Int((width / Cfg.colW).rounded(.up)))
         h = Array(repeating: 0, count: n)
         occ = Array(repeating: false, count: n)
@@ -699,7 +702,13 @@ let layers: [Layer] = [
         return (c >= 0 && c < count) ? c : nil
     }
     func colX(_ c: Int) -> CGFloat { minX + (CGFloat(c) + 0.5) * Cfg.colW }
-    func surface(_ c: Int) -> CGFloat { topY + h[c] }
+    func cornerDrop(_ c: Int) -> CGFloat {
+        let distance = min(colX(c) - minX, minX + width - colX(c))
+        guard cornerRadius > 0, distance < cornerRadius else { return 0 }
+        let inset = cornerRadius - max(0, distance)
+        return cornerRadius - sqrt(max(0, cornerRadius * cornerRadius - inset * inset))
+    }
+    func surface(_ c: Int) -> CGFloat { topY - cornerDrop(c) + h[c] }
 
     func add(at c: Int, amount: CGFloat) {
         let spread: [(Int, CGFloat)] = [(0, 1), (-1, 0.75), (1, 0.75), (-2, 0.45), (2, 0.45), (-3, 0.2), (3, 0.2)]
@@ -741,9 +750,12 @@ let layers: [Layer] = [
             return
         }
         let p = CGMutablePath()
-        p.move(to: CGPoint(x: minX, y: topY))
-        for c in 0..<count { p.addLine(to: CGPoint(x: colX(c), y: topY + h[c])) }
-        p.addLine(to: CGPoint(x: minX + width, y: topY))
+        p.move(to: CGPoint(x: minX, y: topY - cornerRadius))
+        for c in 0..<count { p.addLine(to: CGPoint(x: colX(c), y: surface(c))) }
+        p.addLine(to: CGPoint(x: minX + width, y: topY - cornerRadius))
+        if cornerRadius > 0 {
+            for c in (0..<count).reversed() { p.addLine(to: CGPoint(x: colX(c), y: topY - cornerDrop(c))) }
+        }
         p.closeSubpath()
         body.path = p
         shade.path = p
@@ -1235,9 +1247,158 @@ let layers: [Layer] = [
     }
 }
 
+// MARK: - Growing window icicles
+
+@MainActor func makeWetIceTexture() -> SKTexture {
+    let image = NSImage(size: CGSize(width: 80, height: 48), flipped: false) { _ in
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+        ctx.translateBy(x: 40, y: 22)
+        ctx.scaleBy(x: 1.8, y: 0.75)
+        let colors = [CGColor(red: 0.90, green: 0.97, blue: 1, alpha: 0.45),
+                      CGColor(red: 0.68, green: 0.88, blue: 0.98, alpha: 0.16),
+                      CGColor(red: 0.70, green: 0.91, blue: 1, alpha: 0)] as CFArray
+        guard let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 0.4, 1]) else { return false }
+        ctx.drawRadialGradient(gradient, startCenter: .zero, startRadius: 0,
+                               endCenter: .zero, endRadius: 22, options: [])
+        return true
+    }
+    return SKTexture(image: image)
+}
+
+@MainActor final class WindowIcicle {
+    let windowID: Int
+    let fraction: CGFloat
+    let node = SKNode()
+    let wet: SKSpriteNode
+    let film = SKShapeNode()
+    let body = SKShapeNode()
+    let facet = SKShapeNode()
+    let glint = SKShapeNode()
+    let target = rnd(24, 60)
+    let phase = rnd(0, .pi * 2)
+    var age: CGFloat = 0
+    var length: CGFloat = 0
+
+    init(windowID: Int, fraction: CGFloat, texture: SKTexture) {
+        self.windowID = windowID; self.fraction = fraction
+        wet = SKSpriteNode(texture: texture)
+        wet.size = CGSize(width: 33, height: 21)
+        wet.position.y = 4
+        wet.zPosition = -0.1
+        node.addChild(wet)
+        film.fillColor = NSColor(calibratedRed: 0.75, green: 0.92, blue: 1, alpha: 0.12)
+        film.strokeColor = .clear
+        node.addChild(film)
+        body.fillColor = NSColor(calibratedRed: 0.65, green: 0.86, blue: 0.97, alpha: 0.38)
+        body.strokeColor = NSColor(calibratedRed: 0.85, green: 0.96, blue: 1, alpha: 0.55)
+        body.lineWidth = 0.6
+        body.zPosition = 0.1
+        node.addChild(body)
+        facet.fillColor = NSColor(calibratedRed: 0.87, green: 0.97, blue: 1, alpha: 0.26)
+        facet.strokeColor = .clear
+        facet.zPosition = 0.2
+        node.addChild(facet)
+        glint.strokeColor = NSColor(calibratedWhite: 1, alpha: 0.7)
+        glint.lineWidth = 0.65
+        glint.lineCap = .round
+        glint.zPosition = 0.3
+        node.addChild(glint)
+        node.zPosition = 8
+        redraw(time: 0)
+    }
+
+    func grow(_ dt: CGFloat, amount: Int, time: CGFloat) {
+        age += dt
+        // A wet patch forms first, then slowly freezes into a round-ended taper.
+        if age > 1.5 { length = min(target, length + dt * (0.65 + CGFloat(amount) * 0.5)) }
+        redraw(time: time)
+    }
+
+    func redraw(time: CGFloat) {
+        let reveal = min(1, age / 2)
+        wet.alpha = reveal * (0.80 + 0.08 * sin(time * 1.2 + phase))
+        film.alpha = reveal
+        film.path = CGPath(ellipseIn: CGRect(x: -8, y: -3, width: 16, height: 12), transform: nil)
+        let width = min(5.5, 1.4 + length * 0.07)
+        body.alpha = min(1, length / 4)
+        facet.alpha = body.alpha
+        glint.alpha = body.alpha
+        let outline = CGMutablePath()
+        outline.move(to: CGPoint(x: -width * 1.2, y: 5))
+        outline.addCurve(to: CGPoint(x: -0.4, y: -length),
+            control1: CGPoint(x: -width, y: 0), control2: CGPoint(x: -width * 0.45, y: -length * 0.7))
+        outline.addQuadCurve(to: CGPoint(x: 0.7, y: -length), control: CGPoint(x: 0.1, y: -length - 1))
+        outline.addCurve(to: CGPoint(x: width * 1.2, y: 5),
+            control1: CGPoint(x: width * 0.5, y: -length * 0.6), control2: CGPoint(x: width, y: 0))
+        outline.addQuadCurve(to: CGPoint(x: -width * 1.2, y: 5), control: CGPoint(x: 0, y: 8))
+        outline.closeSubpath()
+        body.path = outline
+        let face = CGMutablePath()
+        face.move(to: CGPoint(x: -width * 0.55, y: 4))
+        face.addQuadCurve(to: CGPoint(x: 0, y: -length * 0.9), control: CGPoint(x: -width * 0.4, y: -length * 0.4))
+        face.addQuadCurve(to: CGPoint(x: width * 0.35, y: 4), control: CGPoint(x: width * 0.15, y: -length * 0.25))
+        face.closeSubpath()
+        facet.path = face
+        let shine = CGMutablePath()
+        shine.move(to: CGPoint(x: -width * 0.8, y: 3))
+        shine.addQuadCurve(to: CGPoint(x: -0.6, y: -length * 0.75), control: CGPoint(x: -width * 0.5, y: -length * 0.3))
+        glint.path = shine
+    }
+
+    func hit(_ point: CGPoint) -> Bool {
+        guard !node.isHidden, length >= 3, let path = body.path else { return false }
+        let local = CGPoint(x: point.x - node.position.x, y: point.y - node.position.y)
+        return path.contains(local) || path.copy(strokingWithWidth: 4, lineCap: .round, lineJoin: .round, miterLimit: 1).contains(local)
+    }
+}
+
+@MainActor final class IceShard {
+    let node = SKShapeNode()
+    let radius = rnd(2, 4)
+    let lifetime = rnd(12, 22)
+    let mass: CGFloat
+    var velocity: CGVector
+    var spin = rnd(-8, 8)
+    var sourceWindowID: Int?
+    var rimFraction: CGFloat = 0
+    var meltSnow: CGFloat = 0
+    weak var pile: Pile?
+    var landed = false
+    var thawed: CGFloat = 0
+
+    init(at point: CGPoint, velocity: CGVector, mass: CGFloat) {
+        self.mass = mass; self.velocity = velocity
+        let shape = CGMutablePath()
+        shape.move(to: CGPoint(x: -radius, y: 0))
+        shape.addLine(to: CGPoint(x: radius * 0.2, y: radius * 1.5))
+        shape.addLine(to: CGPoint(x: radius, y: -radius * 0.8))
+        shape.closeSubpath()
+        node.path = shape
+        node.fillColor = NSColor(calibratedRed: 0.62, green: 0.84, blue: 0.96, alpha: 0.8)
+        node.strokeColor = NSColor(calibratedWhite: 1, alpha: 0.9)
+        node.lineWidth = 0.6
+        node.zPosition = 26
+        node.position = point
+    }
+    func drop(velocity: CGVector = .zero) {
+        pile = nil
+        landed = false
+        self.velocity = velocity
+        node.isHidden = false
+        node.zPosition = 26
+    }
+
+}
+
 // MARK: - Scene
 
 final class SnowScene: SKScene {
+    var icicleAmount = max(0, min(3, UserDefaults.standard.integer(forKey: "icicleAmount")))
+    var icicles: [WindowIcicle] = []
+    var iceShards: [IceShard] = []
+    var iceRims: [Int: Pile] = [:]
+    var wetIceTexture: SKTexture?
+    var nextIceAt: CGFloat = 3
     var flakes: [Flake] = []
     var pool: [Flake] = []
     var piles: [Int: Pile] = [:]                 // window number -> snow on top of it
@@ -1295,6 +1456,7 @@ final class SnowScene: SKScene {
         for b in balls where b.pile === ground { b.drop(vel: .zero) }
         for tree in trees where tree.pile === ground { tree.drop() }
         for gift in presents where gift.pile === ground { gift.drop() }
+        for shard in iceShards where shard.pile === ground { shard.drop() }
         ground?.remove()
         ground = Pile(minX: 0, topY: 0, width: size.width, maxH: Cfg.groundPileMax, parent: world)
     }
@@ -1313,6 +1475,12 @@ final class SnowScene: SKScene {
         trees.removeAll()
         for gift in presents { gift.crop.removeFromParent() }
         presents.removeAll()
+        for icicle in icicles { icicle.node.removeFromParent() }
+        for shard in iceShards { shard.node.removeFromParent() }
+        icicles.removeAll(); iceShards.removeAll()
+        for rim in iceRims.values { rim.remove() }
+        iceRims.removeAll()
+        nextIceAt = t + rnd(2, 5)
     }
 
     // MARK: Flake pool
@@ -1376,6 +1544,7 @@ final class SnowScene: SKScene {
         }
         for tree in trees where tree.pile === p { tree.drop(fling) }
         for gift in presents where gift.pile === p { gift.drop(velocity: fling) }
+        for shard in iceShards where shard.pile === p { shard.drop(velocity: fling) }
         let total = p.total
         guard total > 0.5 else { p.clear(); return }
         let budget = CGFloat(max(0, Cfg.maxClumps - flakes.count + Cfg.targetFlakes))
@@ -1414,11 +1583,218 @@ final class SnowScene: SKScene {
         stepTrees(dt)
         stepBalls(dt)
         stepSanta(dt)
+        stepIce(dt)
         if lightsOn {
             if lights.values.contains(where: { $0.animating(t) }) { updateLights() }   // smooth swing, every frame
             for s in lights.values {
                 for (i, b) in s.bulbs.enumerated() { b.twinkle(t, reveal: s.reveal(i, t)) }
             }
+        }
+    }
+
+    // MARK: Icicle controls and physics
+
+    func setIcicleAmount(_ amount: Int) {
+        icicleAmount = max(0, min(3, amount))
+        UserDefaults.standard.set(icicleAmount, forKey: "icicleAmount")
+        nextIceAt = t + rnd(2, 5)
+        if icicleAmount == 0 {
+            for icicle in icicles { icicle.node.removeFromParent() }
+            icicles.removeAll()
+        }
+    }
+
+    func icicleAt(_ point: CGPoint) -> WindowIcicle? {
+        icicles.reversed().first { icicle in
+            guard icicle.hit(point), let index = order.firstIndex(where: { $0.id == icicle.windowID }) else { return false }
+            return !icePointHidden(point, windowIndex: index)
+        }
+    }
+
+    func shatterIcicle(_ icicle: WindowIcicle) {
+        let count = max(3, min(14, Int(icicle.length / 4)))
+        for index in 0..<count where iceShards.count < 180 {
+            let position = CGPoint(x: icicle.node.position.x + rnd(-2, 2),
+                y: icicle.node.position.y - icicle.length * CGFloat(index) / CGFloat(count))
+            let shard = IceShard(at: position, velocity: CGVector(dx: rnd(-80, 80), dy: rnd(10, 65)),
+                                 mass: max(2, icicle.length * 0.5) / CGFloat(count))
+            shard.sourceWindowID = icicle.windowID
+            world.addChild(shard.node)
+            iceShards.append(shard)
+        }
+        icicle.node.removeFromParent()
+        icicles.removeAll { $0 === icicle }
+    }
+
+    func icePointHidden(_ point: CGPoint, windowIndex: Int) -> Bool {
+        point.x < 0 || point.x > size.width || point.y < 0 || point.y > size.height ||
+            order.prefix(windowIndex).contains { $0.rect.contains(point) }
+    }
+
+    func iceLandingSurface(x: CGFloat, from: CGFloat, to: CGFloat, sourceWindowID: Int? = nil) -> Pile? {
+        var surfaces = piles.filter { $0.key != sourceWindowID }.map { $0.value } + [dockPile, ground].compactMap { $0 }
+        if let source = sourceWindowID, let rim = iceRims[source] { surfaces.append(rim) }
+        return surfaces.filter { pile in
+            guard let c = pile.col(at: x), pile === ground || !pile.occ[c] else { return false }
+            return from >= pile.surface(c) - 0.01 && to <= pile.surface(c)
+        }.max { a, b in a.surface(a.col(at: x)!) < b.surface(b.col(at: x)!) }
+    }
+
+    func updateIceRims() {
+        for shard in iceShards {
+            guard let id = shard.sourceWindowID, iceRims[id] == nil,
+                  let item = order.first(where: { $0.id == id }) else { continue }
+            iceRims[id] = Pile(minX: item.rect.minX, topY: item.rect.minY + 2,
+                               width: item.rect.width, maxH: 5, parent: world)
+        }
+        for id in Array(iceRims.keys) {
+            guard let rim = iceRims[id] else { continue }
+            guard let index = order.firstIndex(where: { $0.id == id }) else {
+                for shard in iceShards where shard.pile === rim { shard.drop() }
+                for shard in iceShards where shard.sourceWindowID == id { shard.sourceWindowID = nil }
+                release(rim, vel: .zero, id: id)
+                rim.remove(); iceRims[id] = nil
+                continue
+            }
+            let rect = order[index].rect
+            // Rebuild a resized sill, keeping fragments attached to their relative horizontal position.
+            if abs(rim.width - rect.width) > 0.5 {
+                let replacement = Pile(minX: rect.minX, topY: rect.minY + 2, width: rect.width, maxH: 5, parent: world)
+                let attached = iceShards.filter { $0.pile === rim && $0.landed }
+                release(rim, vel: .zero, id: id)
+                for shard in attached {
+                    shard.pile = replacement; shard.landed = true
+                    shard.velocity = .zero; shard.node.zPosition = 4.8
+                }
+                rim.remove(); iceRims[id] = replacement
+            }
+            guard let current = iceRims[id] else { continue }
+            current.minX = rect.minX; current.topY = rect.minY + 2
+            for c in 0..<current.count {
+                current.occ[c] = icePointHidden(CGPoint(x: current.colX(c), y: current.topY), windowIndex: index)
+            }
+            for shard in iceShards where shard.pile === current && shard.landed {
+                shard.node.position.x = current.minX + shard.rimFraction * current.width
+                shard.node.position.y = current.topY + shard.radius * 0.2
+            }
+            current.dirty = true
+            current.redraw()
+        }
+    }
+
+    func shedRimSnow(_ shard: IceShard, final: Bool = false) {
+        guard let id = shard.sourceWindowID, let rim = iceRims[id], shard.pile === rim else { return }
+        while shard.meltSnow >= 0.4 || (final && shard.meltSnow > 0.001) {
+            guard flakes.count < Cfg.targetFlakes + Cfg.maxClumps else { break }
+            spawnClump(at: CGPoint(x: shard.node.position.x + rnd(-2, 2), y: rim.topY - 7),
+                       vel: CGVector(dx: rnd(-12, 12), dy: -18), sourceID: id)
+            shard.meltSnow = max(0, shard.meltSnow - 0.4)
+            if let c = rim.col(at: shard.node.position.x) {
+                for offset in -3...3 where c + offset >= 0 && c + offset < rim.count { rim.h[c + offset] *= 0.5 }
+                rim.dirty = true
+            }
+        }
+    }
+
+    func stepIce(_ dt: CGFloat) {
+        updateIceRims()
+        if icicleAmount > 0 && t >= nextIceAt {
+            let candidates = order.enumerated().filter { index, item in
+                item.rect.maxY > 20 && item.rect.maxY < size.height + 4 && item.rect.maxX > 20 && item.rect.minX < size.width - 20 &&
+                icicles.filter { $0.windowID == item.id }.count < icicleAmount * 6
+            }
+            if icicles.count < 90, let chosen = candidates.randomElement() {
+                for _ in 0..<12 {
+                    let rect = chosen.element.rect
+                    let inset = min(40, rect.width * 0.35) / rect.width
+                    let fraction = rnd(inset, 1 - inset)
+                    let center = rect.minX + rect.width * fraction
+                    let point = CGPoint(x: center, y: rect.maxY - 1)
+                    guard !icePointHidden(point, windowIndex: chosen.offset),
+                          !icicles.contains(where: { $0.windowID == chosen.element.id && abs($0.fraction - fraction) * rect.width < 42 }) else { continue }
+                    if wetIceTexture == nil { wetIceTexture = makeWetIceTexture() }
+                    let remaining = min(90 - icicles.count, icicleAmount * 6 - icicles.filter { $0.windowID == chosen.element.id }.count)
+                    let count = min(remaining, Int.random(in: 2...4))
+                    let spacing = rnd(8, 10)
+                    for member in 0..<count {
+                        let x = center + (CGFloat(member) - CGFloat(count - 1) / 2) * spacing
+                        let position = CGPoint(x: x, y: rect.maxY - 1)
+                        guard x > rect.minX + 12 && x < rect.maxX - 12,
+                              !icePointHidden(position, windowIndex: chosen.offset) else { continue }
+                        let localFraction = (x - rect.minX) / rect.width
+                        let icicle = WindowIcicle(windowID: chosen.element.id, fraction: localFraction, texture: wetIceTexture!)
+                        icicle.node.position = CGPoint(x: x, y: rect.maxY - 1)
+                        icicles.append(icicle)
+                        world.addChild(icicle.node)
+                    }
+                    break
+                }
+            }
+            let intervals: [(CGFloat, CGFloat)] = [(0, 0), (6, 12), (2.5, 5), (0.8, 2)]
+            nextIceAt = t + rnd(intervals[icicleAmount].0, intervals[icicleAmount].1)
+        }
+        for icicle in Array(icicles) {
+            guard let index = order.firstIndex(where: { $0.id == icicle.windowID }) else { shatterIcicle(icicle); continue }
+            let rect = order[index].rect
+            icicle.node.position = CGPoint(x: rect.minX + rect.width * icicle.fraction, y: rect.maxY - 1)
+            let top = CGPoint(x: icicle.node.position.x, y: rect.maxY - 1)
+            let bottom = CGPoint(x: top.x, y: rect.maxY - 1 - icicle.length)
+            icicle.node.isHidden = icePointHidden(top, windowIndex: index) || icePointHidden(bottom, windowIndex: index)
+            icicle.node.zPosition = 4.5 // hang beneath the opaque snow along the top edge
+            if icicleAmount > 0 {
+                icicle.grow(dt, amount: icicleAmount, time: t)
+                if icicle.length > rect.height - 8 {
+                    icicle.length = max(0, rect.height - 8)
+                    icicle.redraw(time: t)
+                }
+            }
+        }
+        iceShards.removeAll { shard in
+            if shard.landed && shard.pile == nil { shard.drop() }
+            if !shard.landed {
+                let previous = shard.node.position.y
+                shard.velocity.dy -= Cfg.gravity * dt
+                shard.node.position.x += shard.velocity.dx * dt
+                if let id = shard.sourceWindowID, let owner = order.first(where: { $0.id == id }),
+                   previous >= owner.rect.minY {
+                    shard.node.position.x = min(owner.rect.maxX - 6, max(owner.rect.minX + 6, shard.node.position.x))
+                }
+                shard.node.position.y += shard.velocity.dy * dt
+                shard.node.zRotation += shard.spin * dt
+                if shard.velocity.dy <= 0, let surface = iceLandingSurface(x: shard.node.position.x, from: previous, to: shard.node.position.y, sourceWindowID: shard.sourceWindowID),
+                   let c = surface.col(at: shard.node.position.x) {
+                    shard.landed = true
+                    shard.pile = surface
+                    shard.rimFraction = (shard.node.position.x - surface.minX) / surface.width
+                    shard.velocity = .zero
+                    shard.node.position.y = surface.surface(c) + shard.radius * 0.2
+                    shard.node.zPosition = 4.8 // supporting snow covers the lower part of each fragment
+                } else if shard.node.position.y < -40 || shard.node.position.x < -40 || shard.node.position.x > size.width + 40 {
+                    shard.node.removeFromParent(); return true
+                }
+            } else {
+                let delta = min(1 - shard.thawed, dt / shard.lifetime)
+                shard.thawed += delta
+                if let surface = shard.pile, let c = surface.col(at: shard.node.position.x) {
+                    let onRim = shard.sourceWindowID.flatMap { iceRims[$0] } === surface
+                    surface.add(at: c, amount: delta * shard.mass * (onRim ? 0.5 : 1))
+                    if onRim { shard.meltSnow += delta * shard.mass; shedRimSnow(shard) }
+                    shard.node.isHidden = surface !== ground && surface.occ[c]
+                }
+                shard.node.fillColor = NSColor(calibratedRed: 0.62 + 0.38 * shard.thawed,
+                    green: 0.84 + 0.16 * shard.thawed, blue: 0.96 + 0.04 * shard.thawed, alpha: 0.8 + 0.2 * shard.thawed)
+                shard.node.setScale(1 - shard.thawed * 0.7)
+                if shard.thawed >= 0.999 { shedRimSnow(shard, final: true); shard.node.removeFromParent(); return true }
+            }
+            return false
+        }
+        for id in Array(iceRims.keys) where !iceShards.contains(where: { $0.sourceWindowID == id }) {
+            guard let rim = iceRims[id] else { continue }
+            if rim.total > 0.2 && flakes.count < Cfg.targetFlakes + Cfg.maxClumps {
+                let column = rim.h.indices.max(by: { rim.h[$0] < rim.h[$1] }) ?? 0
+                spawnClump(at: CGPoint(x: rim.colX(column), y: rim.topY - 7), vel: CGVector(dx: 0, dy: -20), sourceID: id)
+            }
+            rim.remove(); iceRims[id] = nil
         }
     }
 
@@ -1651,7 +2027,7 @@ final class SnowScene: SKScene {
     /// does it catch clicks, so you can grab the ball without clicking the window underneath.
     func updateMouseCapture() {
         guard let w = view?.window else { return }
-        let capture = dragTree != nil || treeAt(NSEvent.mouseLocation) != nil || dragBall != nil || ballAt(NSEvent.mouseLocation) != nil
+        let capture = icicleAt(NSEvent.mouseLocation) != nil || dragTree != nil || treeAt(NSEvent.mouseLocation) != nil || dragBall != nil || ballAt(NSEvent.mouseLocation) != nil
         if w.ignoresMouseEvents == capture { w.ignoresMouseEvents = !capture }
     }
 
@@ -1682,6 +2058,7 @@ final class SnowScene: SKScene {
 
     override func mouseDown(with event: NSEvent) {
         let m = event.location(in: self)
+        if let icicle = icicleAt(m) { shatterIcicle(icicle); return }
         if let tree = treeAt(m) {
             if event.clickCount == 2 {
                 tree.lightsOn.toggle()
@@ -2117,7 +2494,7 @@ final class SnowScene: SKScene {
                     // Width changed: drop the snow and start a new pile
                     release(pile, vel: .zero, id: id)
                     pile.remove()
-                    piles[id] = Pile(minX: r.minX, topY: r.maxY, width: r.width, maxH: Cfg.windowPileMax, parent: world)
+                    piles[id] = Pile(minX: r.minX, topY: r.maxY, width: r.width, maxH: Cfg.windowPileMax, cornerRadius: Cfg.windowCornerRadius, parent: world)
                 } else if abs(old.minX - r.minX) > 0.3 || abs(old.maxY - r.maxY) > 0.3 {
                     // Window dragged: fling the snow off
                     let v = CGVector(dx: (r.minX - old.minX) / dt, dy: (r.maxY - old.maxY) / dt)
@@ -2126,7 +2503,7 @@ final class SnowScene: SKScene {
                     release(pile, vel: v, id: id)
                 }
             } else {
-                piles[id] = Pile(minX: r.minX, topY: r.maxY, width: r.width, maxH: Cfg.windowPileMax, parent: world)
+                piles[id] = Pile(minX: r.minX, topY: r.maxY, width: r.width, maxH: Cfg.windowPileMax, cornerRadius: Cfg.windowCornerRadius, parent: world)
             }
             lastRect[id] = r
         }
@@ -2319,6 +2696,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var pauseItem: NSMenuItem!
     var lightsItem: NSMenuItem!
     var santaItem: NSMenuItem!
+    var icicleItems: [NSMenuItem] = []
     var amountItems: [NSMenuItem] = []
     var userPaused = false          // paused from the menu (SpriteKit's own isPaused also changes on sleep, so we can't rely on it)
     var sessionActive = true        // false while the screen is locked or another user is logged in
@@ -2448,6 +2826,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         santaItem.state = scene.santaOn ? .on : .off
         menu.addItem(santaItem)
 
+        let iceMenu = NSMenuItem(title: "Icicles 🧊", action: nil, keyEquivalent: "")
+        let iceOptions = NSMenu()
+        for (level, title) in ["Off", "Light", "Medium", "Heavy"].enumerated() {
+            let option = NSMenuItem(title: title, action: #selector(setIceAmount(_:)), keyEquivalent: "")
+            option.target = self
+            option.tag = level
+            option.state = scene.icicleAmount == level ? .on : .off
+            iceOptions.addItem(option)
+            icicleItems.append(option)
+        }
+        iceMenu.submenu = iceOptions
+        menu.addItem(iceMenu)
+
         let clear = NSMenuItem(title: "Clear Snow", action: #selector(clearSnow), keyEquivalent: "c")
         clear.target = self
         menu.addItem(clear)
@@ -2479,6 +2870,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for it in amountItems { it.state = (it === sender) ? .on : .off }
     }
 
+    @objc func setIceAmount(_ sender: NSMenuItem) {
+        scene.setIcicleAmount(sender.tag)
+        for option in icicleItems { option.state = option.tag == scene.icicleAmount ? .on : .off }
+    }
+
     @objc func toggleSanta() {
         scene.setSanta(!scene.santaOn)
         santaItem.state = scene.santaOn ? .on : .off
@@ -2502,6 +2898,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         🖐️  Carry it: hold the left mouse button on a snowball and drag
         ⛄  Build a snowman: stack three snowballs
         🪟  Make snow fly: drag a window
+        🧊  Icicles: ❄︎ menu → Icicles → Light / Medium / Heavy; click to break
         🎅  Santa: ❄︎ menu → Santa; watch for flying reindeer and falling presents
         🎄  Add a tree: ❄︎ menu → Christmas Tree; drag to move, double-click for lights
         ✨  Hang fairy lights: ❄︎ menu → Fairy Lights
