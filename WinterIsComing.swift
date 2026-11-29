@@ -962,6 +962,11 @@ let layers: [Layer] = [
     var falling = true
     var settledAt: CGFloat = 0
     var landingOffset: CGFloat = 0
+    var checkedForChildren = false
+    var opened = false
+    weak var claimedBy: PlayingChild?
+    let lid = SKNode()
+    let surprise = SKNode()
 
     init(at point: CGPoint, velocity: CGVector, size: CGSize, color: NSColor) {
         self.size = size
@@ -970,6 +975,22 @@ let layers: [Layer] = [
         spin = rnd(-4, 4)
         angle = rnd(-0.4, 0.4)
         body = HolidayArt.present(size: size, color: color)
+        for part in Array(body.children.dropFirst(3)) { part.removeFromParent(); lid.addChild(part) }
+        lid.zPosition = 0.1
+        body.addChild(lid)
+        surprise.zPosition = 0.08
+        surprise.alpha = 0
+        for index in 0..<3 {
+            let star = CGMutablePath()
+            let x = CGFloat(index - 1) * 6
+            star.move(to: CGPoint(x: x, y: 5))
+            star.addLine(to: CGPoint(x: x + 2, y: 1)); star.addLine(to: CGPoint(x: x + 5, y: 0))
+            star.addLine(to: CGPoint(x: x + 2, y: -1)); star.addLine(to: CGPoint(x: x, y: -5))
+            star.addLine(to: CGPoint(x: x - 2, y: -1)); star.addLine(to: CGPoint(x: x - 5, y: 0))
+            star.addLine(to: CGPoint(x: x - 2, y: 1)); star.closeSubpath()
+            HolidayArt.shape(star, color: index == 1 ? .white : HolidayArt.gold, parent: surprise)
+        }
+        body.addChild(surprise)
         crop.addChild(body)
         mask.fillColor = .white
         mask.strokeColor = .clear
@@ -994,6 +1015,7 @@ let layers: [Layer] = [
     func land(on pile: Pile, time: CGFloat) {
         self.pile = pile
         falling = false
+        if !opened { checkedForChildren = false }
         velocity = .zero
         spin = 0
         restingAngle = rnd(-0.13, 0.13)
@@ -1009,6 +1031,15 @@ let layers: [Layer] = [
         for column in 0..<pile.count where abs(pile.colX(column) - x) <= size.width / 2 + Cfg.colW * 2 {
             pile.caps[column] = max(pile.caps[column], y - pile.topY + size.height / 2 + 7)
         }
+    }
+
+    func animateOpening(_ progress: CGFloat) {
+        let p = max(0, min(1, progress))
+        lid.position = CGPoint(x: -size.width * 0.25 * p, y: 7 * p)
+        lid.zRotation = 0.85 * p
+        surprise.position.y = size.height / 2 + p * 13
+        surprise.alpha = sin(p * .pi) * 0.9
+        if p >= 1 { opened = true; claimedBy = nil }
     }
 
     func layout(time: CGFloat) {
@@ -1390,9 +1421,250 @@ let layers: [Layer] = [
 
 }
 
+// MARK: - Children playing in the snow
+
+enum ChildAction {
+    case idle, scooping, packing, windingUp, throwing, knockedOver, gettingUp, wiping, running, opening, celebrating
+}
+
+@MainActor final class PlayingChild {
+    let windowID: Int
+    let node = SKNode()
+    let rig = SKNode()
+    let head = SKNode()
+    let leftArm = SKNode()
+    let rightArm = SKNode()
+    let leftLeg = SKNode()
+    let rightLeg = SKNode()
+    let scarf = SKShapeNode()
+    let faceSnow = SKNode()
+    let heldSnow = SKNode()
+    var fraction: CGFloat
+    var x: CGFloat = 0
+    var y: CGFloat = 0
+    var scale: CGFloat = 1
+    var facing: CGFloat = 1
+    var action: ChildAction = .idle
+    var elapsed: CGFloat = 0
+    var nextActionAt: CGFloat = 0
+    var snowOnFace: CGFloat = 0
+    var packedRadius: CGFloat = 3.7
+    weak var target: PlayingChild?
+    weak var gift: SantaPresent?
+    let phase = rnd(0, .pi * 2)
+    var watchingSanta = false
+
+    init(windowID: Int, fraction: CGFloat, color: NSColor, skin: NSColor) {
+        self.windowID = windowID; self.fraction = fraction
+        node.zPosition = 15
+        node.addChild(rig)
+        let pants = NSColor(calibratedRed: 0.17, green: 0.22, blue: 0.31, alpha: 1)
+        for (leg, x) in [(leftLeg, CGFloat(-4)), (rightLeg, CGFloat(4))] {
+            leg.position = CGPoint(x: x, y: 10)
+            HolidayArt.line([.zero, CGPoint(x: 0, y: -7)], color: pants, width: 4, parent: leg)
+            HolidayArt.box(CGRect(x: -2.5, y: -10, width: 7, height: 4), color: NSColor(calibratedWhite: 0.16, alpha: 1), parent: leg)
+            rig.addChild(leg)
+        }
+        HolidayArt.box(CGRect(x: -9, y: 10, width: 18, height: 17), color: color, parent: rig, radius: 5)
+        HolidayArt.box(CGRect(x: -8, y: 10, width: 16, height: 3), color: color.blended(withFraction: 0.22, of: .black)!, parent: rig)
+        for y: CGFloat in [14, 19, 24] {
+            HolidayArt.oval(CGRect(x: 1, y: y, width: 1.6, height: 1.6), color: HolidayArt.gold, parent: rig)
+        }
+        head.position = CGPoint(x: 0, y: 32)
+        head.zPosition = 1
+        HolidayArt.oval(CGRect(x: -6.5, y: -6, width: 13, height: 13), color: skin, parent: head)
+        HolidayArt.oval(CGRect(x: 4, y: -2, width: 4, height: 3), color: skin, parent: head)
+        HolidayArt.oval(CGRect(x: 2.5, y: 1, width: 1.7, height: 1.7), color: .black, parent: head)
+        HolidayArt.oval(CGRect(x: 1, y: -3, width: 3, height: 2), color: NSColor(calibratedRed: 0.94, green: 0.48, blue: 0.46, alpha: 0.7), parent: head)
+        let hatColor = color.blended(withFraction: 0.25, of: .white)!
+        HolidayArt.oval(CGRect(x: -7, y: 2, width: 14, height: 8), color: hatColor, parent: head)
+        HolidayArt.box(CGRect(x: -7.5, y: 2, width: 15, height: 3), color: .white, parent: head, radius: 1)
+        HolidayArt.oval(CGRect(x: -4, y: 8, width: 5, height: 5), color: .white, parent: head)
+        for (arm, x) in [(leftArm, CGFloat(-7)), (rightArm, CGFloat(7))] {
+            arm.position = CGPoint(x: x, y: 24)
+            arm.zPosition = 3.5
+            HolidayArt.line([.zero, CGPoint(x: 0, y: -9)], color: color, width: 5, parent: arm)
+            HolidayArt.oval(CGRect(x: -2.5, y: -13, width: 5, height: 6), color: HolidayArt.gold, parent: arm)
+            rig.addChild(arm)
+        }
+        rig.addChild(head)
+        scarf.strokeColor = HolidayArt.gold
+        scarf.lineWidth = 3
+        scarf.lineCap = .round
+        scarf.zPosition = 1.3
+        rig.addChild(scarf)
+        faceSnow.zPosition = 2
+        for (x, y, w, h): (CGFloat, CGFloat, CGFloat, CGFloat) in [(-4,-3,7,5),(0,-1,6,5),(-2,2,5,3)] {
+            HolidayArt.oval(CGRect(x: x, y: y, width: w, height: h), color: .white, parent: faceSnow)
+        }
+        head.addChild(faceSnow)
+        heldSnow.zPosition = 4
+        HolidayArt.oval(CGRect(x: -4, y: -3, width: 8, height: 6), color: .white, parent: heldSnow)
+        HolidayArt.oval(CGRect(x: -2, y: -3.5, width: 5, height: 3), color: NSColor(calibratedRed: 0.78, green: 0.85, blue: 0.95, alpha: 1), parent: heldSnow)
+        rig.addChild(heldSnow)
+        pose(time: 0, santa: nil)
+    }
+
+    var headPoint: CGPoint { CGPoint(x: x + facing * 2 * scale, y: y + 32 * scale) }
+    var canBeTarget: Bool {
+        !node.isHidden && action != .knockedOver && action != .gettingUp && action != .wiping && action != .running && action != .opening
+    }
+
+    func begin(_ action: ChildAction) { self.action = action; elapsed = 0 }
+
+    func hit() {
+        snowOnFace = 1
+        target = nil
+        begin(.knockedOver)
+    }
+
+    func pose(time: CGFloat, santa: CGPoint?) {
+        node.position = CGPoint(x: x, y: y)
+        node.setScale(scale)
+        rig.xScale = facing
+        rig.yScale = 1
+        rig.zRotation = 0
+        rig.position = .zero
+        leftArm.zRotation = -0.12
+        rightArm.zRotation = 0.12
+        leftLeg.zRotation = 0
+        rightLeg.zRotation = 0
+        leftLeg.position.y = 10; rightLeg.position.y = 10
+        leftArm.position.y = 24; rightArm.position.y = 24
+        head.zRotation = 0
+        heldSnow.isHidden = true
+        heldSnow.position = CGPoint(x: 10, y: 16)
+        heldSnow.setScale(1)
+        switch action {
+        case .idle:
+            rig.position.y = 0.4 * sin(time * 2 + phase)
+        case .scooping:
+            let bend = sin(min(1, elapsed / 0.9) * .pi)
+            rig.position.y = -6 * bend
+            head.position.y = 32 - 3 * bend
+            leftArm.position.y -= 7 * bend; rightArm.position.y -= 7 * bend
+            leftLeg.position.y += 6 * bend; rightLeg.position.y += 6 * bend
+            leftLeg.zRotation = -0.4 * bend; rightLeg.zRotation = 0.4 * bend
+            rightArm.zRotation = -0.5 * bend
+            leftArm.zRotation = 0.5 * bend
+            heldSnow.isHidden = elapsed < 0.55
+            heldSnow.position = CGPoint(x: 3, y: 8)
+            heldSnow.setScale(max(0.3, elapsed / 0.9))
+        case .packing:
+            leftArm.zRotation = 0.95 + 0.15 * sin(elapsed * 18)
+            rightArm.zRotation = -0.5 - 0.15 * sin(elapsed * 18)
+            heldSnow.isHidden = false
+            heldSnow.position = CGPoint(x: 3, y: 20)
+            heldSnow.xScale = 0.8 + 0.15 * sin(elapsed * 18)
+            heldSnow.yScale = 1.1 - 0.1 * sin(elapsed * 18)
+        case .windingUp:
+            rightArm.zRotation = -2.2 * min(1, elapsed / 0.45)
+            leftArm.zRotation = 0.4
+            heldSnow.isHidden = false
+            heldSnow.position = CGPoint(x: -2, y: 32)
+            rig.zRotation = facing * 0.1 * min(1, elapsed / 0.45)
+        case .throwing:
+            rightArm.zRotation = 1.8 * (1 - min(1, elapsed / 0.45))
+            rig.zRotation = -facing * 0.12 * sin(min(1, elapsed / 0.45) * .pi)
+        case .knockedOver:
+            rig.zRotation = -facing * .pi / 2 * min(1, elapsed / 0.4)
+            rig.position.y = 9 * min(1, elapsed / 0.4)
+            leftArm.zRotation = -0.9; rightArm.zRotation = 0.9
+        case .gettingUp:
+            rig.zRotation = -facing * .pi / 2 * (1 - min(1, elapsed / 0.8))
+            rig.position.y = 9 * (1 - min(1, elapsed / 0.8))
+            rightArm.zRotation = -0.6
+        case .wiping:
+            leftArm.zRotation = 2.65 + 0.3 * sin(elapsed * 13)
+            rightArm.zRotation = -2.65 - 0.3 * sin(elapsed * 13)
+        case .running:
+            let stride = sin(time * 13)
+            leftLeg.zRotation = stride * 0.65; rightLeg.zRotation = -stride * 0.65
+            leftArm.zRotation = -stride * 0.7; rightArm.zRotation = stride * 0.7
+            rig.position.y = abs(stride) * 1.5
+        case .opening:
+            rig.position.y = -4
+            leftLeg.position.y = 14; rightLeg.position.y = 14
+            leftArm.zRotation = 1.1 + 0.15 * sin(elapsed * 9)
+            rightArm.zRotation = 1.5 + 0.15 * cos(elapsed * 9)
+        case .celebrating:
+            leftArm.zRotation = -2.7; rightArm.zRotation = 2.7
+            rig.position.y = max(0, sin(elapsed * 8)) * 3
+        }
+        if action != .scooping { head.position.y = 32 }
+        if let santa = santa {
+            let direction: CGFloat = santa.x >= x ? 1 : -1
+            rig.xScale = direction
+            head.zRotation = min(0.35, max(-0.3, atan2(santa.y - headPoint.y, abs(santa.x - x) + 1) * 0.35))
+            heldSnow.isHidden = action != .packing && action != .windingUp
+            heldSnow.position = CGPoint(x: -8, y: 14)
+            if action != .knockedOver && action != .gettingUp && action != .wiping {
+                rig.position.y = 0
+                leftLeg.zRotation = 0; rightLeg.zRotation = 0
+                rightArm.zRotation = 2.5 + 0.15 * sin(time * 3 + phase)
+                leftArm.zRotation = -0.15
+            }
+        }
+        faceSnow.alpha = snowOnFace
+        let cloth = CGMutablePath()
+        cloth.move(to: CGPoint(x: -7, y: 27))
+        cloth.addQuadCurve(to: CGPoint(x: -15, y: 24 + 1.5 * sin(time * 4 + phase)), control: CGPoint(x: -13, y: 28))
+        scarf.path = cloth
+    }
+}
+
+@MainActor final class ChildSnowball {
+    static let gravity: CGFloat = 420
+    let ball: Snowball
+    let start: CGPoint
+    let velocity: CGVector
+    let intendedHit: Bool
+    weak var target: PlayingChild?
+    let sourceWindowID: Int
+    var age: CGFloat = 0
+    let flightTime: CGFloat
+
+    init(from start: CGPoint, to destination: CGPoint, target: PlayingChild, sourceWindowID: Int,
+         intendedHit: Bool, radius: CGFloat, ceiling: CGFloat = .greatestFiniteMagnitude, body: SKTexture, specks: SKTexture) {
+        self.start = start; self.target = target; self.sourceWindowID = sourceWindowID
+        self.intendedHit = intendedHit
+        let desiredPeak = max(start.y, destination.y) + max(35, min(110, abs(destination.x - start.x) * 0.18))
+        let peak = min(desiredPeak, max(max(start.y, destination.y) + 8, ceiling - 8))
+        let up = sqrt(2 * (peak - start.y) / Self.gravity)
+        let down = sqrt(2 * (peak - destination.y) / Self.gravity)
+        flightTime = up + down
+        velocity = CGVector(dx: (destination.x - start.x) / flightTime, dy: Self.gravity * up)
+        ball = Snowball(body: body, specks: specks)
+        ball.r = radius
+        ball.x = start.x; ball.y = start.y
+        ball.node.zPosition = 22
+        ball.layout()
+    }
+
+    func position(at time: CGFloat) -> CGPoint {
+        CGPoint(x: start.x + velocity.dx * time,
+                y: start.y + velocity.dy * time - 0.5 * Self.gravity * time * time)
+    }
+
+    func step(_ dt: CGFloat) {
+        age += dt
+        let point = position(at: age)
+        ball.x = point.x; ball.y = point.y
+        ball.vel = CGVector(dx: velocity.dx, dy: velocity.dy - Self.gravity * age)
+        ball.specks.zRotation -= velocity.dx * dt / max(1, ball.r)
+        ball.node.xScale = 1 + 0.04 * sin(age * 15)
+        ball.node.yScale = 1 - 0.04 * sin(age * 15)
+        ball.layout()
+    }
+}
+
 // MARK: - Scene
 
 final class SnowScene: SKScene {
+    var childrenOn = UserDefaults.standard.bool(forKey: "childrenPlaying")
+    var playingChildren: [PlayingChild] = []
+    var childSnowballs: [ChildSnowball] = []
+    var nextChildAt: CGFloat = 0.3
     var icicleAmount = max(0, min(3, UserDefaults.standard.integer(forKey: "icicleAmount")))
     var icicles: [WindowIcicle] = []
     var iceShards: [IceShard] = []
@@ -1462,6 +1734,8 @@ final class SnowScene: SKScene {
     }
 
     func clearAll() {
+        clearChildren()
+        nextChildAt = t + 2
         for p in piles.values { p.clear(); p.redraw() }
         dockPile?.clear()
         dockPile?.redraw()
@@ -1584,11 +1858,247 @@ final class SnowScene: SKScene {
         stepBalls(dt)
         stepSanta(dt)
         stepIce(dt)
+        stepChildren(dt)
         if lightsOn {
             if lights.values.contains(where: { $0.animating(t) }) { updateLights() }   // smooth swing, every frame
             for s in lights.values {
                 for (i, b) in s.bulbs.enumerated() { b.twinkle(t, reveal: s.reveal(i, t)) }
             }
+        }
+    }
+
+    // MARK: Snowball fights
+
+    func setChildren(_ enabled: Bool) {
+        childrenOn = enabled
+        UserDefaults.standard.set(enabled, forKey: "childrenPlaying")
+        nextChildAt = t + 0.3
+        if !enabled { clearChildren() }
+    }
+
+    func clearChildren() {
+        for child in playingChildren {
+            child.node.removeFromParent()
+            if let gift = child.gift, !gift.opened { gift.claimedBy = nil; gift.animateOpening(0) }
+        }
+        for shot in childSnowballs { shot.ball.node.removeFromParent() }
+        playingChildren.removeAll(); childSnowballs.removeAll()
+    }
+
+    func childSpotFree(windowID: Int, x: CGFloat) -> Bool {
+        guard let pile = piles[windowID] else { return false }
+        return !playingChildren.contains { $0.windowID == windowID && abs($0.x - x) < 60 } &&
+            !trees.contains { $0.pile === pile && abs($0.x - x) < 42 } &&
+            !balls.contains { $0.pile === pile && abs($0.x - x) < $0.r + 18 } &&
+            !presents.contains { $0.pile === pile && abs($0.x - x) < 30 }
+    }
+
+    @discardableResult func spawnChild() -> PlayingChild? {
+        guard playingChildren.count < 10 else { return nil }
+        let candidates = order.enumerated().filter { _, item in
+            guard let pile = piles[item.id] else { return false }
+            return pile.total > 6 && item.rect.maxY > 0 && item.rect.maxY < size.height - 20 &&
+                playingChildren.filter { $0.windowID == item.id }.count < 3
+        }.shuffled()
+        for (index, item) in candidates {
+            guard let pile = piles[item.id] else { continue }
+            let positions = (0..<pile.count).filter { c in
+                let x = pile.colX(c)
+                return pile.h[c] > 0.5 && !pile.occ[c] && x > max(20, pile.minX + 22) &&
+                    x < min(size.width - 20, pile.minX + pile.width - 22) &&
+                    !order.prefix(index).contains(where: { $0.rect.contains(CGPoint(x: x, y: pile.topY + 20)) }) &&
+                    childSpotFree(windowID: item.id, x: x)
+            }
+            guard let c = positions.randomElement() else { continue }
+            let coats = [HolidayArt.red, NSColor(calibratedRed: 0.12, green: 0.48, blue: 0.58, alpha: 1),
+                         NSColor(calibratedRed: 0.46, green: 0.29, blue: 0.65, alpha: 1),
+                         NSColor(calibratedRed: 0.20, green: 0.43, blue: 0.28, alpha: 1)]
+            let skins = [NSColor(calibratedRed: 0.96, green: 0.77, blue: 0.63, alpha: 1),
+                         NSColor(calibratedRed: 0.66, green: 0.43, blue: 0.29, alpha: 1),
+                         NSColor(calibratedRed: 0.39, green: 0.25, blue: 0.19, alpha: 1)]
+            let child = PlayingChild(windowID: item.id, fraction: (pile.colX(c) - pile.minX) / pile.width,
+                                     color: coats.randomElement()!, skin: skins.randomElement()!)
+            child.x = pile.colX(c); child.y = pile.surface(c)
+            child.scale = min(1, max(0.55, (size.height - child.y - 4) / 46))
+            child.nextActionAt = t + rnd(0.5, 2.5)
+            child.pose(time: t, santa: nil)
+            playingChildren.append(child)
+            world.addChild(child.node)
+            return child
+        }
+        return nil
+    }
+
+    /// Scoop real surface snow; no snowball is created when the local pile is empty.
+    func scoopSnow(for child: PlayingChild) -> Bool {
+        guard let pile = piles[child.windowID], let center = pile.col(at: child.x) else { return false }
+        let columns = max(0, center - 4)...min(pile.count - 1, center + 4)
+        let available = columns.reduce(CGFloat(0)) { $0 + (pile.occ[$1] ? 0 : pile.h[$1]) }
+        let radius = 3.7 * child.scale
+        let required = CGFloat.pi * radius * radius * 0.7 / Cfg.colW
+        guard available >= required else { return false }
+        for c in columns where !pile.occ[c] { pile.h[c] -= required * pile.h[c] / available }
+        pile.dirty = true
+        child.packedRadius = radius
+        return true
+    }
+
+    func opponent(for child: PlayingChild) -> PlayingChild? {
+        let candidates = playingChildren.filter { $0 !== child && $0.canBeTarget && abs($0.x - child.x) > 35 }
+        let across = candidates.filter { $0.windowID != child.windowID }
+        return (!across.isEmpty && rnd(0, 1) < 0.65 ? across : candidates).randomElement()
+    }
+
+    func throwSnowball(from child: PlayingChild, hitDraw: CGFloat = rnd(0, 1)) {
+        guard let target = child.target, target.canBeTarget, let pile = piles[target.windowID],
+              let body = ballTex, let specks = speckTex else { return }
+        let hit = hitDraw < 0.2
+        let aim: CGPoint
+        if hit { aim = target.headPoint }
+        else {
+            let side: CGFloat = Bool.random() ? 1 : -1
+            let x = min(pile.minX + pile.width - 10, max(pile.minX + 10, target.x + side * rnd(23, 38)))
+            let c = pile.col(at: x)!
+            aim = CGPoint(x: x, y: pile.surface(c) + child.packedRadius)
+        }
+        let start = CGPoint(x: child.x + child.facing * 17 * child.scale, y: child.y + 27 * child.scale)
+        let shot = ChildSnowball(from: start, to: aim, target: target, sourceWindowID: child.windowID,
+                                 intendedHit: hit, radius: child.packedRadius, ceiling: size.height, body: body, specks: specks)
+        childSnowballs.append(shot)
+        world.addChild(shot.ball.node)
+    }
+
+    /// Exactly one 50% decision per landing; only playingChildren on this window can claim the gift.
+    func considerGiftForChildren(_ gift: SantaPresent, draw: CGFloat = rnd(0, 1)) {
+        guard childrenOn, !gift.falling, !gift.opened, !gift.checkedForChildren else { return }
+        gift.checkedForChildren = true
+        guard draw < 0.5, let surface = gift.pile,
+              let child = playingChildren.filter({ child in
+                  piles[child.windowID] === surface && child.canBeTarget && child.gift == nil
+              }).min(by: { abs($0.x - gift.x) < abs($1.x - gift.x) }) else { return }
+        child.gift = gift
+        gift.claimedBy = child
+        child.target = nil
+        child.begin(.running)
+    }
+
+    func santaForChildren() -> CGPoint? {
+        guard let flight = flight,
+              flight.node.calculateAccumulatedFrame().intersects(CGRect(origin: .zero, size: size)) else { return nil }
+        return flight.node.convert(CGPoint(x: 15, y: 40), to: world)
+    }
+
+    func stepChildren(_ dt: CGFloat) {
+        guard childrenOn else { return }
+        playingChildren.removeAll { child in
+            guard piles[child.windowID] != nil else {
+                child.node.removeFromParent()
+                child.gift?.claimedBy = nil
+                return true
+            }
+            return false
+        }
+        if t >= nextChildAt {
+            spawnChild()
+            nextChildAt = t + rnd(1.5, 3.5)
+        }
+        let santa = santaForChildren()
+        for child in playingChildren {
+            guard let pile = piles[child.windowID] else { continue }
+            child.x = pile.minX + child.fraction * pile.width
+            guard let c = pile.col(at: child.x) else { child.node.isHidden = true; continue }
+            let index = order.firstIndex { $0.id == child.windowID } ?? 0
+            child.y = pile.surface(c)
+            child.node.isHidden = pile.occ[c] || order.prefix(index).contains { $0.rect.contains(child.headPoint) }
+            child.watchingSanta = santa != nil
+            let recovery = child.action == .knockedOver || child.action == .gettingUp || child.action == .wiping
+            if santa != nil && !recovery {
+                child.pose(time: t, santa: santa)
+                continue
+            }
+            if child.node.isHidden { continue }
+            child.elapsed += dt
+            switch child.action {
+            case .idle:
+                if t >= child.nextActionAt, let target = opponent(for: child) {
+                    child.target = target
+                    child.facing = target.x >= child.x ? 1 : -1
+                    child.begin(.scooping)
+                }
+            case .scooping:
+                if child.elapsed >= 0.9 {
+                    if scoopSnow(for: child) { child.begin(.packing) }
+                    else { child.begin(.idle); child.nextActionAt = t + rnd(1, 3) }
+                }
+            case .packing:
+                if child.elapsed >= 0.65 { child.begin(.windingUp) }
+            case .windingUp:
+                if child.elapsed >= 0.45 { throwSnowball(from: child); child.begin(.throwing) }
+            case .throwing:
+                if child.elapsed >= 0.45 { child.begin(.idle); child.nextActionAt = t + rnd(2, 5) }
+            case .knockedOver:
+                if child.elapsed >= 0.8 { child.begin(.gettingUp) }
+            case .gettingUp:
+                if child.elapsed >= 0.8 { child.begin(.wiping) }
+            case .wiping:
+                child.snowOnFace = max(0, 1 - max(0, child.elapsed - 0.3) / 1.2)
+                if child.elapsed >= 1.5 { child.snowOnFace = 0; child.begin(.idle); child.nextActionAt = t + 1 }
+            case .running, .opening:
+                guard let gift = child.gift, !gift.falling, !gift.opened, gift.pile === pile,
+                      presents.contains(where: { $0 === gift }) else {
+                    child.gift?.claimedBy = nil; child.gift = nil; child.begin(.idle); continue
+                }
+                if child.action == .running {
+                    let side: CGFloat = child.x <= gift.x ? -1 : 1
+                    let goal = min(pile.minX + pile.width - 16, max(pile.minX + 16, gift.x + side * 15))
+                    let distance = goal - child.x
+                    child.facing = gift.x >= child.x ? 1 : -1
+                    let movement = min(abs(distance), dt * 52) * (distance >= 0 ? 1 : -1)
+                    child.x += movement
+                    child.fraction = (child.x - pile.minX) / pile.width
+                    if abs(distance) < 2 { child.begin(.opening) }
+                } else {
+                    gift.animateOpening(child.elapsed / 1.6)
+                    if gift.opened { child.gift = nil; child.begin(.celebrating) }
+                }
+            case .celebrating:
+                if child.elapsed >= 0.9 { child.begin(.idle); child.nextActionAt = t + 1 }
+            }
+            child.pose(time: t, santa: santa)
+        }
+        stepChildSnowballs(dt)
+    }
+
+    func segmentDistance(_ point: CGPoint, from a: CGPoint, to b: CGPoint) -> CGFloat {
+        let dx = b.x - a.x, dy = b.y - a.y
+        let lengthSquared = dx * dx + dy * dy
+        let fraction = lengthSquared > 0 ? min(1, max(0, ((point.x - a.x) * dx + (point.y - a.y) * dy) / lengthSquared)) : 0
+        return hypot(point.x - a.x - fraction * dx, point.y - a.y - fraction * dy)
+    }
+
+    func stepChildSnowballs(_ dt: CGFloat) {
+        childSnowballs.removeAll { shot in
+            let previous = CGPoint(x: shot.ball.x, y: shot.ball.y)
+            shot.step(dt)
+            let current = CGPoint(x: shot.ball.x, y: shot.ball.y)
+            var surface: Pile?
+            if shot.intendedHit, let target = shot.target, target.canBeTarget,
+               playingChildren.contains(where: { $0 === target }),
+               segmentDistance(target.headPoint, from: previous, to: current) <= 6 * target.scale + shot.ball.r {
+                target.hit()
+                surface = piles[target.windowID]
+            } else if shot.ball.vel.dy < 0 {
+                surface = iceLandingSurface(x: current.x, from: previous.y - shot.ball.r, to: current.y - shot.ball.r)
+            }
+            if let surface = surface {
+                splat(shot.ball, on: surface)
+                shot.ball.node.removeFromParent()
+                return true
+            }
+            if shot.age > 10 || current.y < -40 || current.x < -80 || current.x > size.width + 80 {
+                shot.ball.node.removeFromParent(); return true
+            }
+            return false
         }
     }
 
@@ -1852,6 +2362,7 @@ final class SnowScene: SKScene {
                 gift.angle += gift.spin * dt
                 if gift.velocity.dy <= 0, let pile = presentLanding(x: gift.x, from: previous, to: gift.bottom) {
                     gift.land(on: pile, time: t)
+                    considerGiftForChildren(gift)
                 }
             } else if let pile = gift.pile, let c = pile.col(at: gift.x) {
                 gift.y = pile.topY + gift.landingOffset
@@ -2696,6 +3207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var pauseItem: NSMenuItem!
     var lightsItem: NSMenuItem!
     var santaItem: NSMenuItem!
+    var childrenItem: NSMenuItem!
     var icicleItems: [NSMenuItem] = []
     var amountItems: [NSMenuItem] = []
     var userPaused = false          // paused from the menu (SpriteKit's own isPaused also changes on sleep, so we can't rely on it)
@@ -2826,6 +3338,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         santaItem.state = scene.santaOn ? .on : .off
         menu.addItem(santaItem)
 
+        childrenItem = NSMenuItem(title: "Kinder 🧒", action: #selector(toggleChildren), keyEquivalent: "k")
+        childrenItem.target = self
+        childrenItem.state = scene.childrenOn ? .on : .off
+        menu.addItem(childrenItem)
+
         let iceMenu = NSMenuItem(title: "Icicles 🧊", action: nil, keyEquivalent: "")
         let iceOptions = NSMenu()
         for (level, title) in ["Off", "Light", "Medium", "Heavy"].enumerated() {
@@ -2875,6 +3392,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for option in icicleItems { option.state = option.tag == scene.icicleAmount ? .on : .off }
     }
 
+    @objc func toggleChildren() {
+        scene.setChildren(!scene.childrenOn)
+        childrenItem.state = scene.childrenOn ? .on : .off
+    }
+
     @objc func toggleSanta() {
         scene.setSanta(!scene.santaOn)
         santaItem.state = scene.santaOn ? .on : .off
@@ -2898,6 +3420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         🖐️  Carry it: hold the left mouse button on a snowball and drag
         ⛄  Build a snowman: stack three snowballs
         🪟  Make snow fly: drag a window
+        🧒  Children: ❄︎ menu → Kinder; watch a snowball fight, Santa and gift surprises
         🧊  Icicles: ❄︎ menu → Icicles → Light / Medium / Heavy; click to break
         🎅  Santa: ❄︎ menu → Santa; watch for flying reindeer and falling presents
         🎄  Add a tree: ❄︎ menu → Christmas Tree; drag to move, double-click for lights
