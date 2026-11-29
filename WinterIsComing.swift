@@ -878,6 +878,363 @@ let layers: [Layer] = [
     func remove() { node.removeFromParent() }
 }
 
+// MARK: - Santa's sleigh and presents
+
+/// Small vector details share the palette and soft outlines of the snowmen and trees.
+@MainActor enum HolidayArt {
+    static let red = NSColor(calibratedRed: 0.72, green: 0.09, blue: 0.13, alpha: 1)
+    static let gold = NSColor(calibratedRed: 0.96, green: 0.72, blue: 0.28, alpha: 1)
+    static let brown = NSColor(calibratedRed: 0.43, green: 0.25, blue: 0.14, alpha: 1)
+
+    @discardableResult static func shape(_ path: CGPath, color: NSColor, parent: SKNode,
+                                        stroke: NSColor = .clear, width: CGFloat = 1) -> SKShapeNode {
+        let node = SKShapeNode(path: path)
+        node.fillColor = color
+        node.strokeColor = stroke
+        node.lineWidth = width
+        node.lineCap = .round
+        node.lineJoin = .round
+        node.zPosition = CGFloat(parent.children.count) * 0.01
+        parent.addChild(node)
+        return node
+    }
+
+    @discardableResult static func oval(_ rect: CGRect, color: NSColor, parent: SKNode) -> SKShapeNode {
+        shape(CGPath(ellipseIn: rect, transform: nil), color: color, parent: parent)
+    }
+
+    @discardableResult static func box(_ rect: CGRect, color: NSColor, parent: SKNode, radius: CGFloat = 2) -> SKShapeNode {
+        shape(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil), color: color, parent: parent)
+    }
+
+    @discardableResult static func line(_ points: [CGPoint], color: NSColor, width: CGFloat, parent: SKNode) -> SKShapeNode {
+        let path = CGMutablePath()
+        if let first = points.first { path.move(to: first) }
+        for point in points.dropFirst() { path.addLine(to: point) }
+        return shape(path, color: .clear, parent: parent, stroke: color, width: width)
+    }
+
+    static func present(size: CGSize, color: NSColor) -> SKNode {
+        let node = SKNode()
+        let w = size.width, h = size.height
+        box(CGRect(x: -w / 2, y: -h / 2, width: w, height: h), color: color, parent: node)
+        box(CGRect(x: -w / 2, y: -h / 2, width: w, height: 3), color: .black.withAlphaComponent(0.13), parent: node, radius: 1)
+        box(CGRect(x: -2, y: -h / 2, width: 4, height: h), color: gold, parent: node, radius: 0.5)
+        box(CGRect(x: -w / 2 - 1, y: h / 2 - 4, width: w + 2, height: 5), color: color.blended(withFraction: 0.15, of: .white) ?? color, parent: node, radius: 1)
+        box(CGRect(x: -2, y: h / 2 - 4, width: 4, height: 5), color: gold, parent: node, radius: 0.5)
+        let bow = CGMutablePath()
+        bow.move(to: CGPoint(x: 0, y: h / 2))
+        bow.addCurve(to: CGPoint(x: 0, y: h / 2 + 1), control1: CGPoint(x: -13, y: h / 2 + 10), control2: CGPoint(x: -9, y: h / 2 - 2))
+        bow.addCurve(to: CGPoint(x: 0, y: h / 2), control1: CGPoint(x: 10, y: h / 2 + 10), control2: CGPoint(x: 12, y: h / 2 - 2))
+        shape(bow, color: .clear, parent: node, stroke: gold, width: 1.7)
+        return node
+    }
+}
+
+@MainActor final class SantaPresent {
+    static let colors: [NSColor] = [HolidayArt.red,
+        NSColor(calibratedRed: 0.08, green: 0.44, blue: 0.33, alpha: 1),
+        NSColor(calibratedRed: 0.20, green: 0.32, blue: 0.64, alpha: 1),
+        NSColor(calibratedRed: 0.58, green: 0.24, blue: 0.53, alpha: 1)]
+    let crop = SKCropNode()
+    let mask = SKShapeNode()
+    let body: SKNode
+    let size: CGSize
+    var x: CGFloat
+    var y: CGFloat
+    var velocity: CGVector
+    var spin: CGFloat
+    var angle: CGFloat
+    var restingAngle: CGFloat = 0
+    weak var pile: Pile?
+    var falling = true
+    var settledAt: CGFloat = 0
+    var landingOffset: CGFloat = 0
+
+    init(at point: CGPoint, velocity: CGVector, size: CGSize, color: NSColor) {
+        self.size = size
+        x = point.x; y = point.y
+        self.velocity = velocity
+        spin = rnd(-4, 4)
+        angle = rnd(-0.4, 0.4)
+        body = HolidayArt.present(size: size, color: color)
+        crop.addChild(body)
+        mask.fillColor = .white
+        mask.strokeColor = .clear
+        crop.maskNode = mask
+        crop.zPosition = 25
+        layout(time: 0)
+    }
+
+    var bottom: CGFloat {
+        y - (abs(cos(angle)) * size.height + abs(sin(angle)) * size.width) / 2
+    }
+
+    func drop(velocity: CGVector = .zero) {
+        falling = true
+        pile = nil
+        self.velocity = velocity
+        spin = rnd(-3, 3)
+        crop.zPosition = 25
+        crop.isHidden = false
+    }
+
+    func land(on pile: Pile, time: CGFloat) {
+        self.pile = pile
+        falling = false
+        velocity = .zero
+        spin = 0
+        restingAngle = rnd(-0.13, 0.13)
+        angle = restingAngle
+        let c = pile.col(at: x)!
+        // Only the existing snow can cover the box on impact: at most its lower fifth.
+        let sink = min(pile.h[c], size.height * 0.2)
+        y = pile.surface(c) + size.height / 2 - sink
+        landingOffset = y - pile.topY
+        settledAt = time
+        crop.zPosition = 9
+        // Make room for a real local drift to eventually cover even a gift landing in deep snow.
+        for column in 0..<pile.count where abs(pile.colX(column) - x) <= size.width / 2 + Cfg.colW * 2 {
+            pile.caps[column] = max(pile.caps[column], y - pile.topY + size.height / 2 + 7)
+        }
+    }
+
+    func layout(time: CGFloat) {
+        crop.position = CGPoint(x: x, y: y)
+        let elapsed = time - settledAt
+        body.zRotation = falling ? angle : restingAngle + 0.12 * exp(-elapsed * 8) * sin(elapsed * 18)
+        let visible = CGMutablePath()
+        if !falling, let pile = pile {
+            let extent = max(size.width, size.height) + 8
+            var edge = x - extent
+            visible.move(to: CGPoint(x: -extent, y: 100))
+            while edge < x + extent {
+                let c = pile.col(at: edge + 0.01)
+                let end = min(x + extent, c.map { pile.minX + CGFloat($0 + 1) * Cfg.colW } ?? (edge + Cfg.colW))
+                let height = c.map { pile.surface($0) - y } ?? -100
+                visible.addLine(to: CGPoint(x: edge - x, y: height))
+                visible.addLine(to: CGPoint(x: end - x, y: height))
+                edge = max(edge + 0.01, end)
+            }
+            visible.addLine(to: CGPoint(x: extent, y: 100))
+            visible.closeSubpath()
+        } else { visible.addRect(CGRect(x: -100, y: -100, width: 200, height: 200)) }
+        mask.path = visible
+    }
+}
+
+@MainActor final class FlyingReindeer {
+    let node = SKNode()
+    let head = SKNode()
+    let tail = SKNode()
+    var legs: [SKNode] = []
+    let phase: CGFloat
+
+    init(phase: CGFloat, leader: Bool) {
+        self.phase = phase
+        for i in 0..<4 {
+            let leg = SKNode()
+            leg.position = CGPoint(x: i < 2 ? -10 : 10, y: -3)
+            let path = CGMutablePath()
+            path.move(to: .zero)
+            path.addLine(to: CGPoint(x: i % 2 == 0 ? -3 : 3, y: -9))
+            path.addLine(to: CGPoint(x: 4, y: -18))
+            HolidayArt.shape(path, color: .clear, parent: leg,
+                             stroke: i % 2 == 0 ? HolidayArt.brown : HolidayArt.brown.blended(withFraction: 0.2, of: .black)!, width: 2.7)
+            HolidayArt.box(CGRect(x: 1, y: -19, width: 6, height: 3), color: NSColor(calibratedWhite: 0.16, alpha: 1), parent: leg, radius: 1)
+            node.addChild(leg)
+            legs.append(leg)
+        }
+        HolidayArt.oval(CGRect(x: -19, y: -6, width: 38, height: 19), color: HolidayArt.brown, parent: node)
+        HolidayArt.oval(CGRect(x: -10, y: -4, width: 22, height: 9), color: NSColor(calibratedRed: 0.64, green: 0.43, blue: 0.25, alpha: 1), parent: node)
+        HolidayArt.box(CGRect(x: 3, y: -5, width: 4, height: 17), color: HolidayArt.red, parent: node)
+        HolidayArt.oval(CGRect(x: 3, y: 2, width: 4, height: 4), color: HolidayArt.gold, parent: node)
+        tail.position = CGPoint(x: -17, y: 5)
+        HolidayArt.oval(CGRect(x: -9, y: -1, width: 11, height: 5), color: NSColor(calibratedRed: 0.76, green: 0.64, blue: 0.43, alpha: 1), parent: tail)
+        node.addChild(tail)
+        head.position = CGPoint(x: 12, y: 9)
+        HolidayArt.oval(CGRect(x: -3, y: -3, width: 12, height: 21), color: HolidayArt.brown, parent: head)
+        HolidayArt.oval(CGRect(x: 1, y: 11, width: 18, height: 11), color: HolidayArt.brown, parent: head)
+        HolidayArt.oval(CGRect(x: 7, y: 12, width: 13, height: 6), color: NSColor(calibratedRed: 0.67, green: 0.47, blue: 0.29, alpha: 1), parent: head)
+        HolidayArt.oval(CGRect(x: 17, y: 14, width: 4, height: 4), color: leader ? .systemRed : .black, parent: head)
+        HolidayArt.oval(CGRect(x: 8, y: 18, width: 2, height: 2), color: .black, parent: head)
+        HolidayArt.oval(CGRect(x: -3, y: 21, width: 8, height: 4), color: HolidayArt.brown, parent: head)
+        for side in 0..<2 {
+            let x = CGFloat(side * 5)
+            HolidayArt.line([CGPoint(x: x, y: 21), CGPoint(x: x - 3, y: 28), CGPoint(x: x - 1, y: 35)], color: HolidayArt.gold, width: 1.5, parent: head)
+            HolidayArt.line([CGPoint(x: x - 3, y: 28), CGPoint(x: x - 8, y: 31), CGPoint(x: x - 8, y: 35)], color: HolidayArt.gold, width: 1.3, parent: head)
+        }
+        node.addChild(head)
+    }
+
+    func animate(_ time: CGFloat) {
+        for (i, leg) in legs.enumerated() { leg.zRotation = 0.65 * sin(time * 7 + phase + CGFloat(i) * .pi / 1.6) }
+        head.zRotation = 0.07 * sin(time * 3.5 + phase)
+        tail.zRotation = 0.3 * sin(time * 5 + phase)
+    }
+}
+
+@MainActor final class SantaFlight {
+    let node = SKNode()
+    let sleigh = SKNode()
+    let santa = SKNode()
+    let arm = SKNode()
+    let hat = SKNode()
+    let scarf = SKShapeNode()
+    let reins = SKShapeNode()
+    var reindeer: [FlyingReindeer] = []
+    var cargo: [SKNode] = []
+    let startedAt: CGFloat
+    let duration: CGFloat
+    let screenWidth: CGFloat
+    let baseY: CGFloat
+    let amplitude: CGFloat
+    let phase = rnd(0, .pi * 2)
+    var dropFractions: [CGFloat]
+    let dropCargoIndices: [Int]
+    var dropped = 0
+    private(set) var progress: CGFloat = 0
+    private(set) var verticalVelocity: CGFloat = 0
+    private(set) var horizontalVelocity: CGFloat = 0
+
+    init(size: CGSize, time: CGFloat) {
+        startedAt = time
+        screenWidth = size.width
+        duration = (size.width + 540) / rnd(145, 190)
+        let margin = min(115, size.height * 0.3)
+        // Keep each flight's gentle oscillation inside its randomly chosen screen half.
+        amplitude = min(rnd(22, 48), max(0, (size.height / 2 - margin) / 2.25))
+        let low = margin + amplitude
+        let high = max(low, size.height - margin - amplitude)
+        if rnd(0, 1) < 0.8 {
+            baseY = rnd(min(high, size.height / 2 + amplitude * 1.25), high)
+        } else {
+            baseY = rnd(low, max(low, size.height / 2 - amplitude * 1.25))
+        }
+        let count = Int.random(in: 1...2)
+        dropCargoIndices = Array((0..<SantaPresent.colors.count).shuffled().prefix(count))
+        dropFractions = (0..<count).map { i in count == 1 ? rnd(0.36, 0.70) : (i == 0 ? rnd(0.30, 0.45) : rnd(0.59, 0.76)) }
+        node.zPosition = 30
+        node.setScale(min(1, size.height / 400))
+        node.addChild(sleigh)
+        // Cargo at the rear of the sleigh, with bows and ribbons visible above its rim.
+        for i in 0..<4 {
+            let present = HolidayArt.present(size: CGSize(width: 18 + CGFloat(i % 2) * 3, height: 19), color: SantaPresent.colors[i])
+            present.position = CGPoint(x: -33 + CGFloat(i % 2) * 19, y: 14 + CGFloat(i / 2) * 17)
+            sleigh.addChild(present)
+            cargo.append(present)
+        }
+        let hull = CGMutablePath()
+        hull.move(to: CGPoint(x: -49, y: 19))
+        hull.addQuadCurve(to: CGPoint(x: -35, y: -8), control: CGPoint(x: -49, y: -9))
+        hull.addLine(to: CGPoint(x: 30, y: -8))
+        hull.addQuadCurve(to: CGPoint(x: 46, y: 17), control: CGPoint(x: 48, y: -1))
+        hull.addQuadCurve(to: CGPoint(x: 35, y: 24), control: CGPoint(x: 47, y: 29))
+        hull.addLine(to: CGPoint(x: 27, y: 10))
+        hull.addLine(to: CGPoint(x: -30, y: 10))
+        hull.closeSubpath()
+        let body = HolidayArt.shape(hull, color: HolidayArt.red, parent: sleigh, stroke: HolidayArt.gold, width: 1.4)
+        body.zPosition = 2
+        let runner = CGMutablePath()
+        runner.move(to: CGPoint(x: -47, y: -17))
+        runner.addQuadCurve(to: CGPoint(x: 46, y: -17), control: CGPoint(x: 5, y: -24))
+        runner.addCurve(to: CGPoint(x: 47, y: -7), control1: CGPoint(x: 66, y: -15), control2: CGPoint(x: 58, y: -1))
+        HolidayArt.shape(runner, color: .clear, parent: sleigh, stroke: HolidayArt.gold, width: 2.3)
+        for x: CGFloat in [-29, 23] { HolidayArt.line([CGPoint(x: x, y: -7), CGPoint(x: x + 4, y: -18)], color: HolidayArt.gold, width: 2, parent: sleigh) }
+        for x: CGFloat in [-18, 0, 18] { HolidayArt.oval(CGRect(x: x, y: -2, width: 3, height: 3), color: HolidayArt.gold, parent: body) }
+        santa.position = CGPoint(x: 12, y: 12)
+        sleigh.addChild(santa)
+        HolidayArt.box(CGRect(x: 2, y: -3, width: 20, height: 7), color: NSColor(calibratedWhite: 0.12, alpha: 1), parent: santa)
+        HolidayArt.oval(CGRect(x: -12, y: 0, width: 28, height: 30), color: HolidayArt.red, parent: santa)
+        HolidayArt.box(CGRect(x: -12, y: 5, width: 28, height: 5), color: NSColor(calibratedWhite: 0.15, alpha: 1), parent: santa)
+        HolidayArt.box(CGRect(x: 5, y: 5, width: 5, height: 5), color: HolidayArt.gold, parent: santa, radius: 0.5)
+        HolidayArt.oval(CGRect(x: -7, y: 24, width: 22, height: 21), color: NSColor(calibratedRed: 0.96, green: 0.77, blue: 0.63, alpha: 1), parent: santa)
+        HolidayArt.oval(CGRect(x: -9, y: 18, width: 22, height: 17), color: .white, parent: santa)
+        HolidayArt.oval(CGRect(x: 4, y: 30, width: 12, height: 5), color: .white, parent: santa)
+        HolidayArt.oval(CGRect(x: 11, y: 33, width: 7, height: 5), color: NSColor(calibratedRed: 0.97, green: 0.67, blue: 0.56, alpha: 1), parent: santa)
+        HolidayArt.oval(CGRect(x: 10, y: 39, width: 2, height: 2), color: .black, parent: santa)
+        hat.position = CGPoint(x: 3, y: 43)
+        hat.zPosition = 0.6
+        santa.addChild(hat)
+        let hatPath = CGMutablePath()
+        hatPath.move(to: CGPoint(x: -11, y: 0))
+        hatPath.addQuadCurve(to: CGPoint(x: -13, y: 18), control: CGPoint(x: -1, y: 24))
+        hatPath.addQuadCurve(to: CGPoint(x: 11, y: 0), control: CGPoint(x: 11, y: 19))
+        hatPath.closeSubpath()
+        HolidayArt.shape(hatPath, color: HolidayArt.red, parent: hat)
+        HolidayArt.box(CGRect(x: -12, y: -2, width: 25, height: 5), color: .white, parent: hat)
+        HolidayArt.oval(CGRect(x: -18, y: 13, width: 8, height: 8), color: .white, parent: hat)
+        arm.position = CGPoint(x: 9, y: 22)
+        arm.zPosition = 0.5
+        santa.addChild(arm)
+        HolidayArt.line([.zero, CGPoint(x: 10, y: -4), CGPoint(x: 20, y: 2)], color: HolidayArt.red, width: 7, parent: arm)
+        HolidayArt.oval(CGRect(x: 15, y: -1, width: 8, height: 7), color: NSColor(calibratedWhite: 0.94, alpha: 1), parent: arm)
+        scarf.strokeColor = HolidayArt.red
+        scarf.lineWidth = 4
+        scarf.lineCap = .round
+        santa.addChild(scarf)
+        reins.strokeColor = NSColor(calibratedRed: 0.39, green: 0.23, blue: 0.12, alpha: 1)
+        reins.lineWidth = 1.1
+        reins.zPosition = 4
+        node.addChild(reins)
+        for i in 0..<3 {
+            let deer = FlyingReindeer(phase: CGFloat(i) * 1.8, leader: i == 2)
+            node.addChild(deer.node)
+            reindeer.append(deer)
+        }
+        animate(time: time)
+    }
+
+    func animate(time: CGFloat) {
+        let age = max(0, time - startedAt)
+        progress = age / duration
+        let speed = (screenWidth + 540) / duration
+        let y = baseY + amplitude * sin(age * 0.75 + phase) + amplitude * 0.25 * sin(age * 1.45 + phase)
+        verticalVelocity = amplitude * 0.75 * cos(age * 0.75 + phase) + amplitude * 0.3625 * cos(age * 1.45 + phase)
+        horizontalVelocity = speed
+        node.position = CGPoint(x: -270 + speed * age, y: y)
+        let pitch = atan2(verticalVelocity, speed)
+        sleigh.zRotation = pitch * 0.55 + 0.025 * sin(age * 2.8)
+        sleigh.position.y = 2 * sin(age * 3)
+        santa.position.y = 12 + 1.3 * sin(age * 3 + 0.5)
+        arm.zRotation = 0.08 * sin(age * 3.1) - pitch * 0.2
+        hat.zRotation = 0.10 * sin(age * 2.4 + 1)
+        for (i, gift) in cargo.enumerated() { gift.zRotation = 0.06 * sin(age * 2.6 + CGFloat(i)) }
+        let cloth = CGMutablePath()
+        cloth.move(to: CGPoint(x: -4, y: 24))
+        cloth.addCurve(to: CGPoint(x: -27, y: 26 + 4 * sin(age * 5)), control1: CGPoint(x: -12, y: 27), control2: CGPoint(x: -18, y: 20 + 4 * cos(age * 4)))
+        scarf.path = cloth
+        let rope = CGMutablePath()
+        let hand = node.convert(CGPoint(x: 20, y: 2), from: arm)
+        for (i, deer) in reindeer.enumerated() {
+            let offset = CGFloat(i)
+            deer.node.position = CGPoint(x: 86 + offset * 65, y: 11 + offset * 8 + 5 * sin(age * 3.2 - offset * 0.8))
+            deer.node.zRotation = pitch * 0.65 + 0.045 * sin(age * 3 + offset)
+            deer.animate(age)
+            let harness = node.convert(CGPoint(x: 5, y: 8), from: deer.node)
+            for side in 0..<2 {
+                let dy = CGFloat(side) * 2.5
+                rope.move(to: CGPoint(x: hand.x, y: hand.y + dy))
+                rope.addCurve(to: CGPoint(x: harness.x, y: harness.y + dy),
+                    control1: CGPoint(x: hand.x + (harness.x - hand.x) * 0.35, y: hand.y - 9 + 4 * sin(age * 4 + offset) + dy),
+                    control2: CGPoint(x: harness.x - 25, y: harness.y - 8 + 3 * cos(age * 4 - offset) + dy))
+            }
+        }
+        reins.path = rope
+    }
+
+    func releasePresent() -> SantaPresent? {
+        guard dropped < dropFractions.count, progress >= dropFractions[dropped] else { return nil }
+        let cargoIndex = dropCargoIndices[dropped]
+        let gift = cargo[cargoIndex]
+        let point = node.parent?.convert(.zero, from: gift) ?? .zero
+        gift.isHidden = true
+        dropped += 1
+        return SantaPresent(at: point, velocity: CGVector(dx: horizontalVelocity * 0.38, dy: verticalVelocity - 12),
+                            size: CGSize(width: rnd(19, 25), height: rnd(19, 25)), color: SantaPresent.colors[cargoIndex])
+    }
+}
+
 // MARK: - Scene
 
 final class SnowScene: SKScene {
@@ -900,6 +1257,11 @@ final class SnowScene: SKScene {
     var lastDockStatus = ""
     var lights: [Int: LightString] = [:]
     var lightsOn = UserDefaults.standard.bool(forKey: "fairyLights")   // off by default, remembered between launches
+    var santaOn = UserDefaults.standard.bool(forKey: "santaFlights")
+    var flight: SantaFlight?
+    var presents: [SantaPresent] = []
+    var nextSantaAt: CGFloat = 10
+    var lastSantaAt: CGFloat = -.greatestFiniteMagnitude
     var trees: [ChristmasTree] = []
     var dragTree: ChristmasTree?
     var balls: [Snowball] = []
@@ -920,6 +1282,7 @@ final class SnowScene: SKScene {
         speckTex = makeSpeckTexture()
         addChild(world)
         resetGround()
+        if santaOn { nextSantaAt = t + rnd(10, 25) }
         for _ in 0..<Cfg.targetFlakes { spawnFlake(y: rnd(0, size.height)) }
     }
 
@@ -931,6 +1294,7 @@ final class SnowScene: SKScene {
     func resetGround() {
         for b in balls where b.pile === ground { b.drop(vel: .zero) }
         for tree in trees where tree.pile === ground { tree.drop() }
+        for gift in presents where gift.pile === ground { gift.drop() }
         ground?.remove()
         ground = Pile(minX: 0, topY: 0, width: size.width, maxH: Cfg.groundPileMax, parent: world)
     }
@@ -947,6 +1311,8 @@ final class SnowScene: SKScene {
         dragTree = nil
         for tree in trees { tree.crop.removeFromParent() }
         trees.removeAll()
+        for gift in presents { gift.crop.removeFromParent() }
+        presents.removeAll()
     }
 
     // MARK: Flake pool
@@ -1009,6 +1375,7 @@ final class SnowScene: SKScene {
             b.drop(vel: CGVector(dx: fling.dx + rnd(-30, 30), dy: fling.dy + rnd(20, 80)))
         }
         for tree in trees where tree.pile === p { tree.drop(fling) }
+        for gift in presents where gift.pile === p { gift.drop(velocity: fling) }
         let total = p.total
         guard total > 0.5 else { p.clear(); return }
         let budget = CGFloat(max(0, Cfg.maxClumps - flakes.count + Cfg.targetFlakes))
@@ -1046,12 +1413,77 @@ final class SnowScene: SKScene {
         } else if let b = dragBall { stepDrag(b, dt) } else { updateRolling() }
         stepTrees(dt)
         stepBalls(dt)
+        stepSanta(dt)
         if lightsOn {
             if lights.values.contains(where: { $0.animating(t) }) { updateLights() }   // smooth swing, every frame
             for s in lights.values {
                 for (i, b) in s.bulbs.enumerated() { b.twinkle(t, reveal: s.reveal(i, t)) }
             }
         }
+    }
+
+    // MARK: Santa flights
+
+    func setSanta(_ enabled: Bool) {
+        santaOn = enabled
+        UserDefaults.standard.set(enabled, forKey: "santaFlights")
+        if enabled {
+            nextSantaAt = max(t + rnd(10, 25), lastSantaAt + 10)
+        } else {
+            flight?.node.removeFromParent()
+            flight = nil
+        }
+    }
+
+    /// Window tops and ground only; choose by geometric height, independent of window enumeration.
+    func presentLanding(x: CGFloat, from: CGFloat, to: CGFloat) -> Pile? {
+        let surfaces = Array(piles.values) + [ground].compactMap { $0 }
+        return surfaces.filter { pile in
+            guard let c = pile.col(at: x), pile === ground || !pile.occ[c] else { return false }
+            return from >= pile.surface(c) - 0.5 && to <= pile.surface(c)
+        }.max { a, b in
+            a.surface(a.col(at: x)!) < b.surface(b.col(at: x)!)
+        }
+    }
+
+    func stepSanta(_ dt: CGFloat) {
+        if santaOn {
+            if flight == nil && t >= nextSantaAt && t - lastSantaAt >= 10 {
+                let visitor = SantaFlight(size: size, time: t)
+                flight = visitor
+                world.addChild(visitor.node)
+                lastSantaAt = t
+            }
+            if let visitor = flight {
+                visitor.animate(time: t)
+                while let gift = visitor.releasePresent() {
+                    presents.append(gift)
+                    world.addChild(gift.crop)
+                }
+                if visitor.progress >= 1 {
+                    visitor.node.removeFromParent()
+                    flight = nil
+                    nextSantaAt = max(lastSantaAt + 10, t + rnd(10, 30))
+                }
+            }
+        }
+        for gift in presents {
+            if gift.falling {
+                let previous = gift.bottom
+                gift.velocity.dy -= Cfg.gravity * dt
+                gift.x = min(size.width - gift.size.width / 2, max(gift.size.width / 2, gift.x + gift.velocity.dx * dt))
+                gift.y += gift.velocity.dy * dt
+                gift.angle += gift.spin * dt
+                if gift.velocity.dy <= 0, let pile = presentLanding(x: gift.x, from: previous, to: gift.bottom) {
+                    gift.land(on: pile, time: t)
+                }
+            } else if let pile = gift.pile, let c = pile.col(at: gift.x) {
+                gift.y = pile.topY + gift.landingOffset
+                gift.crop.isHidden = pile !== ground && pile.occ[c]
+            } else { gift.drop() }
+            gift.layout(time: t)
+        }
+        // Presents remain intact beneath the real snow, just like fallen trees.
     }
 
     // MARK: Christmas trees
@@ -1886,6 +2318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
     var pauseItem: NSMenuItem!
     var lightsItem: NSMenuItem!
+    var santaItem: NSMenuItem!
     var amountItems: [NSMenuItem] = []
     var userPaused = false          // paused from the menu (SpriteKit's own isPaused also changes on sleep, so we can't rely on it)
     var sessionActive = true        // false while the screen is locked or another user is logged in
@@ -2010,6 +2443,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         tree.target = self
         menu.addItem(tree)
 
+        santaItem = NSMenuItem(title: "Santa 🎅", action: #selector(toggleSanta), keyEquivalent: "s")
+        santaItem.target = self
+        santaItem.state = scene.santaOn ? .on : .off
+        menu.addItem(santaItem)
+
         let clear = NSMenuItem(title: "Clear Snow", action: #selector(clearSnow), keyEquivalent: "c")
         clear.target = self
         menu.addItem(clear)
@@ -2041,6 +2479,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for it in amountItems { it.state = (it === sender) ? .on : .off }
     }
 
+    @objc func toggleSanta() {
+        scene.setSanta(!scene.santaOn)
+        santaItem.state = scene.santaOn ? .on : .off
+    }
+
     @objc func addChristmasTree() {
         if !scene.addChristmasTree() { NSSound.beep() }
     }
@@ -2059,6 +2502,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         🖐️  Carry it: hold the left mouse button on a snowball and drag
         ⛄  Build a snowman: stack three snowballs
         🪟  Make snow fly: drag a window
+        🎅  Santa: ❄︎ menu → Santa; watch for flying reindeer and falling presents
         🎄  Add a tree: ❄︎ menu → Christmas Tree; drag to move, double-click for lights
         ✨  Hang fairy lights: ❄︎ menu → Fairy Lights
 
