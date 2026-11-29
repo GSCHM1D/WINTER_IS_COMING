@@ -16,6 +16,7 @@ Snow falls on your desktop and piles up on your windows and Dock. Roll it into s
 - **Hold a snowball** with the left mouse button and carry it anywhere
 - **Stack three snowballs** and they turn into a snowman with a carrot nose and a red scarf
 - **A falling snowball goes *poof*** into a soft heap of snow, ready to be rolled again
+- **Christmas trees**: add one from the ❄︎ menu to a free spot on the highest window. Drag to move it and double-click to toggle its lights. Actual flake impacts build connected snow pillows across all front branch tiers and edges, with random local differences in thickness; ground snow also covers the base of standing trees; loaded branch sides droop independently and shed snow onto the surface below; a fall of two tree heights onto the ground topples them, and fresh snowfall builds real ground snow that covers their flattened branches from below. Buried trees stay intact beneath the snow. If there is no free spot on the highest window, no tree is added. **Clear Snow** also removes trees.
 - **Fairy lights**: colorful twinkling lights that swing into place along the top of your windows. They're off by default, so turn them on from the ❄︎ menu (or press `L`)
 
 ## How to play 🎮

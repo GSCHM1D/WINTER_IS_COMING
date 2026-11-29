@@ -216,6 +216,421 @@ let layers: [Layer] = [
     }
 }
 
+// MARK: - Christmas tree
+
+@MainActor final class ChristmasTree {
+    static let height: CGFloat = 76
+    static let halfWidth: CGFloat = 25
+    let node = SKNode()
+    let snow = SKNode()
+    let lights = SKNode()
+    let crop = SKCropNode()
+    let mask = SKShapeNode()
+    let fallen = SKNode()
+    var bulbs: [Bulb] = []
+    var caps: [SKShapeNode] = []
+    var snowGlows: [SKSpriteNode] = []
+    var x: CGFloat = 0
+    var y: CGFloat = 0
+    weak var pile: Pile?
+    var falling = false
+    var dragging = false
+    var toppled = false
+    var lightsOn = false
+    var velocity = CGVector.zero
+    var fallPeak: CGFloat = 0
+    static let snowSamples = 21
+    var branchSnow = Array(repeating: Array(repeating: CGFloat(0), count: snowSamples), count: 3)
+    var frontSnow = Array(repeating: Array(repeating: CGFloat(0), count: snowSamples), count: 3)
+    var frontCaps: [SKShapeNode] = []
+    var branches: [SKShapeNode] = []
+    var snowLoad: CGFloat { branchSnow.flatMap { $0 }.reduce(0, +) + frontSnow.flatMap { $0 }.reduce(0, +) }
+
+    init(texture: SKTexture) {
+        node.zPosition = 6.6
+        let trunk = SKShapeNode(rect: CGRect(x: -4, y: 0, width: 8, height: 19), cornerRadius: 2)
+        trunk.fillColor = NSColor(calibratedRed: 0.35, green: 0.21, blue: 0.12, alpha: 1)
+        trunk.strokeColor = .clear
+        node.addChild(trunk)
+        for i in 0..<3 {
+            let base = CGFloat(12 + i * 17)
+            let width = CGFloat(25 - i * 6)
+            let path = CGMutablePath()
+            path.move(to: CGPoint(x: -width, y: base))
+            path.addQuadCurve(to: CGPoint(x: 0, y: base + 30), control: CGPoint(x: -8, y: base + 19))
+            path.addQuadCurve(to: CGPoint(x: width, y: base), control: CGPoint(x: 8, y: base + 19))
+            path.addQuadCurve(to: CGPoint(x: -width, y: base), control: CGPoint(x: 0, y: base - 5))
+            let branch = SKShapeNode(path: path)
+            branch.fillColor = NSColor(calibratedRed: 0.08, green: 0.28 + CGFloat(i) * 0.035, blue: 0.19, alpha: 1)
+            branch.strokeColor = NSColor(calibratedRed: 0.05, green: 0.21, blue: 0.15, alpha: 1)
+            branch.lineWidth = 1
+            node.addChild(branch)
+            branches.append(branch)
+            for _ in 0..<Self.snowSamples {
+                let cap = SKShapeNode()
+                cap.strokeColor = NSColor(calibratedWhite: 0.98, alpha: 1)
+                cap.lineCap = .round
+                snow.addChild(cap)
+                caps.append(cap)
+                let front = SKShapeNode()
+                front.fillColor = NSColor(calibratedWhite: 0.98, alpha: 1)
+                front.strokeColor = .clear
+                snow.addChild(front)
+                frontCaps.append(front)
+            }
+        }
+        snow.zPosition = 2
+        node.addChild(snow)
+        let wire = CGMutablePath()
+        for i in 0..<16 {
+            let f = CGFloat(i) / 15
+            let y = 17 + f * 51
+            let x = sin(f * .pi * 6) * (24 - f * 18)
+            let point = CGPoint(x: x, y: y)
+            if i == 0 { wire.move(to: point) } else { wire.addLine(to: point) }
+            let bulb = Bulb(texture: texture, color: LightString.colors[i % LightString.colors.count])
+            bulb.glow.position = point
+            bulb.core.position = point
+            bulb.glow.setScale(0.65)
+            bulb.core.setScale(0.65)
+            bulbs.append(bulb)
+            let throughSnow = SKSpriteNode(texture: texture)
+            throughSnow.color = bulb.glow.color
+            throughSnow.colorBlendFactor = 1
+            throughSnow.size = CGSize(width: 15, height: 15)
+            throughSnow.zPosition = 2.1
+            throughSnow.alpha = 0
+            node.addChild(throughSnow)
+            snowGlows.append(throughSnow)
+            lights.addChild(bulb.glow)
+            lights.addChild(bulb.core)
+        }
+        let cord = SKShapeNode(path: wire)
+        cord.strokeColor = NSColor(calibratedWhite: 0.15, alpha: 1)
+        cord.lineWidth = 0.8
+        lights.addChild(cord)
+        lights.zPosition = 1
+        lights.isHidden = true
+        node.addChild(lights)
+        // A fallen fir has a horizontal trunk and flattened branch fans resting on the ground.
+        let fallenTrunk = SKShapeNode(rect: CGRect(x: -Self.height / 2, y: 1, width: Self.height - 3, height: 5), cornerRadius: 2)
+        fallenTrunk.fillColor = trunk.fillColor
+        fallenTrunk.strokeColor = .clear
+        fallen.addChild(fallenTrunk)
+        for i in 0..<3 {
+            let start = CGFloat(-29 + i * 19)
+            let length = CGFloat(37 - i * 5)
+            let rise = CGFloat(17 - i * 3)
+            let path = CGMutablePath()
+            path.move(to: CGPoint(x: start - 5, y: 1))
+            path.addQuadCurve(to: CGPoint(x: start, y: rise), control: CGPoint(x: start - 11, y: rise * 0.65))
+            path.addLine(to: CGPoint(x: start + length, y: 4))
+            path.addQuadCurve(to: CGPoint(x: start - 5, y: 1), control: CGPoint(x: start + length * 0.4, y: -1))
+            let fan = SKShapeNode(path: path)
+            fan.fillColor = NSColor(calibratedRed: 0.08, green: 0.28 + CGFloat(i) * 0.035, blue: 0.19, alpha: 1)
+            fan.strokeColor = NSColor(calibratedRed: 0.05, green: 0.21, blue: 0.15, alpha: 1)
+            fallen.addChild(fan)
+            let needles = CGMutablePath()
+            for j in 0..<5 {
+                let x = start + CGFloat(j) * length / 6
+                needles.move(to: CGPoint(x: x + 8, y: 4))
+                needles.addLine(to: CGPoint(x: x, y: max(5, rise - CGFloat(j) * 2)))
+            }
+            let detail = SKShapeNode(path: needles)
+            detail.strokeColor = NSColor(calibratedRed: 0.15, green: 0.39, blue: 0.25, alpha: 1)
+            detail.lineWidth = 0.7
+            fallen.addChild(detail)
+        }
+        crop.addChild(fallen)
+        mask.fillColor = .white
+        mask.strokeColor = .clear
+        crop.maskNode = mask
+        crop.addChild(node)
+        crop.zPosition = 6.6
+        updateSnow()
+    }
+
+    func sideLoad(tier: Int, right: Bool) -> CGFloat {
+        let middle = Self.snowSamples / 2
+        return branchSnow[tier].enumerated().reduce(CGFloat(0)) { sum, sample in
+            sum + ((right ? sample.offset >= middle : sample.offset <= middle) ? sample.element + frontSnow[tier][sample.offset] : 0)
+        }
+    }
+
+    func droop(tier: Int, at localX: CGFloat) -> CGFloat {
+        let width = CGFloat(25 - tier * 6)
+        let fraction = min(1, abs(localX) / width)
+        return min(11, sideLoad(tier: tier, right: localX >= 0) * 1.1) * fraction * fraction
+    }
+
+    func branchY(tier: Int, at localX: CGFloat) -> CGFloat {
+        let width = CGFloat(25 - tier * 6)
+        return CGFloat(12 + tier * 17) + 30 * (1 - abs(localX) / width) - droop(tier: tier, at: localX)
+    }
+
+    func sampleIndex(tier: Int, at localX: CGFloat) -> Int {
+        let width = CGFloat(25 - tier * 6)
+        return max(0, min(Self.snowSamples - 1, Int(((localX / width + 1) * CGFloat(Self.snowSamples - 1) / 2).rounded())))
+    }
+
+    func canopyHit(at worldX: CGFloat) -> (tier: Int, sample: Int, height: CGFloat)? {
+        let localX = worldX - x
+        var best: (tier: Int, sample: Int, height: CGFloat)?
+        for tier in 0..<3 where abs(localX) <= CGFloat(25 - tier * 6) {
+            let sample = sampleIndex(tier: tier, at: localX)
+            let height = y + branchY(tier: tier, at: localX) + branchSnow[tier][sample]
+            if best == nil || height > best!.height { best = (tier, sample, height) }
+        }
+        return best
+    }
+
+    func frontY(tier: Int, at localX: CGFloat) -> CGFloat {
+        let bottom = CGFloat(12 + tier * 17) - 3 - droop(tier: tier, at: localX)
+        return bottom + (branchY(tier: tier, at: localX) - bottom) * 0.55
+    }
+
+    func snowImpact(at worldX: CGFloat, from: CGFloat, to: CGFloat, inFront: Bool, depthTier: Int? = nil)
+        -> (tier: Int, sample: Int, height: CGFloat)? {
+        if !inFront {
+            guard let hit = canopyHit(at: worldX), from >= hit.height, to <= hit.height else { return nil }
+            if let pile = pile, let c = pile.col(at: worldX), hit.height <= pile.surface(c) { return nil }
+            return hit
+        }
+        // Foreground flakes can strike the visible branch faces below the outer silhouette.
+        let localX = worldX - x
+        var best: (tier: Int, sample: Int, height: CGFloat)?
+        for tier in 0..<3 where (depthTier == nil || depthTier == tier) && abs(localX) < CGFloat(25 - tier * 6) - 1 {
+            let sample = sampleIndex(tier: tier, at: localX)
+            let height = y + frontY(tier: tier, at: localX) + frontSnow[tier][sample] / 2
+            let point = CGPoint(x: localX, y: height - y)
+            guard branches[tier].path?.contains(point) == true,
+                  (depthTier != nil || !branches.indices.contains(where: { $0 > tier && branches[$0].path?.contains(point) == true })),
+                  from >= height, to <= height else { continue }
+            if let pile = pile, let c = pile.col(at: worldX), height <= pile.surface(c) { continue }
+            if best == nil || height > best!.height { best = (tier, sample, height) }
+        }
+        return best
+    }
+
+    /// A hit settles across a small branch fan; repeated random hits form irregular, joined pillows.
+    func accumulateSnow(tier: Int, sample: Int, amount: CGFloat) {
+        let radius = 4
+        let indices = max(0, sample - radius)...min(Self.snowSamples - 1, sample + radius)
+        let total = indices.reduce(CGFloat(0)) { $0 + CGFloat(radius + 1 - abs($1 - sample)) }
+        for index in indices {
+            let share = amount * CGFloat(radius + 1 - abs(index - sample)) / total
+            branchSnow[tier][index] += share * 0.25
+            frontSnow[tier][index] += share * 0.75
+        }
+    }
+
+    /// Rounded joins prevent thin snow ribbons from exposing the sampled polygon corners.
+    func appendSnowCurve(_ points: [CGPoint], to path: CGMutablePath, move: Bool) {
+        guard let first = points.first else { return }
+        if move { path.move(to: first) } else { path.addLine(to: first) }
+        for index in 1..<points.count {
+            let control = points[index - 1]
+            let point = points[index]
+            let middle = CGPoint(x: (control.x + point.x) / 2, y: (control.y + point.y) / 2)
+            path.addQuadCurve(to: middle, control: control)
+        }
+        if let last = points.last { path.addQuadCurve(to: last, control: last) }
+    }
+
+    func snowThickness(tier: Int, sample: Int) -> CGFloat {
+        let weights: [CGFloat] = [1, 4, 6, 4, 1]
+        var load: CGFloat = 0
+        for offset in -2...2 {
+            let index = min(Self.snowSamples - 1, max(0, sample + offset))
+            load += frontSnow[tier][index] * weights[offset + 2] / 16
+        }
+        return min(12, load * 14)
+    }
+
+    func updateSnow() {
+        for tier in 0..<3 {
+            let width = CGFloat(25 - tier * 6)
+            let step = 2 * width / CGFloat(Self.snowSamples - 1)
+            let branch = CGMutablePath()
+            for sample in 0..<Self.snowSamples {
+                let localX = -width + CGFloat(sample) * step
+                let point = CGPoint(x: localX, y: branchY(tier: tier, at: localX))
+                if sample == 0 { branch.move(to: point) } else { branch.addLine(to: point) }
+                let cap = caps[tier * Self.snowSamples + sample]
+                let load = branchSnow[tier][sample]
+                cap.isHidden = load <= 0
+                if load < 0.8 {
+                    // Fresh dust settles in compact soft clumps, never hairline strokes.
+                    let diameter = min(2.8, 1.1 + load * 2)
+                    cap.path = CGPath(ellipseIn: CGRect(x: localX - diameter / 2,
+                        y: point.y - diameter * 0.2, width: diameter, height: diameter * 0.8), transform: nil)
+                    cap.fillColor = .white
+                    cap.strokeColor = .clear
+                    cap.alpha = min(1, load / 0.18)
+                } else {
+                    let patch = CGMutablePath()
+                    let lo = max(-width, localX - step * 0.65)
+                    let hi = min(width, localX + step * 0.65)
+                    let points = (0...4).map { index -> CGPoint in
+                        let x = lo + (hi - lo) * CGFloat(index) / 4
+                        return CGPoint(x: x, y: branchY(tier: tier, at: x) + load / 2)
+                    }
+                    appendSnowCurve(points, to: patch, move: true)
+                    cap.path = patch
+                    cap.fillColor = .clear
+                    cap.strokeColor = .white
+                    cap.lineWidth = load
+                    cap.lineJoin = .round
+                    cap.alpha = 1
+                }
+                frontCaps[tier * Self.snowSamples + sample].isHidden = true
+            }
+            // Continuous front-facing pillows, with thickness driven by local landed snow.
+            let pillow = CGMutablePath()
+            var upper: [CGPoint] = []
+            var lower: [CGPoint] = []
+            for sample in 0..<Self.snowSamples {
+                let localX = -width + CGFloat(sample) * step
+                let thickness = snowThickness(tier: tier, sample: sample)
+                let center = frontY(tier: tier, at: localX)
+                upper.append(CGPoint(x: localX, y: center + thickness * 0.65))
+                lower.append(CGPoint(x: localX, y: center - thickness * 0.35))
+            }
+            appendSnowCurve(upper, to: pillow, move: true)
+            appendSnowCurve(Array(lower.reversed()), to: pillow, move: false)
+            pillow.closeSubpath()
+            let front = frontCaps[tier * Self.snowSamples]
+            front.path = pillow
+            let deepest = (frontSnow[tier].max() ?? 0) * 14
+            let joined = max(0, min(1, (deepest - 1.5) / 1.5))
+            front.alpha = joined
+            front.isHidden = deepest <= 0
+            // Blend fresh rounded deposits into the established continuous snow cover.
+            for sample in stride(from: 1, to: Self.snowSamples, by: 3) {
+                let dust = frontCaps[tier * Self.snowSamples + sample]
+                let load = frontSnow[tier][sample] * 14
+                dust.isHidden = load <= 0 || joined >= 1
+                let localX = -width + CGFloat(sample) * step
+                let radius = 0.7 + min(1.1, load * 0.55)
+                dust.path = CGPath(ellipseIn: CGRect(x: localX - radius,
+                    y: frontY(tier: tier, at: localX) - radius * 0.5,
+                    width: radius * 2, height: radius * 1.5), transform: nil)
+                dust.alpha = min(1, load / 0.8) * (1 - joined)
+            }
+            // Each half bends independently under the snow actually resting on it.
+            for sample in (0..<Self.snowSamples).reversed() {
+                let localX = -width + CGFloat(sample) * step
+                branch.addLine(to: CGPoint(x: localX, y: CGFloat(12 + tier * 17) - 3 - droop(tier: tier, at: localX)))
+            }
+            branch.closeSubpath()
+            branches[tier].path = branch
+        }
+    }
+
+    func drop(_ velocity: CGVector = .zero) {
+        pile = nil
+        dragging = false
+        falling = true
+        self.velocity = velocity
+        fallPeak = y
+    }
+
+    func layout() {
+        crop.position = CGPoint(x: x, y: y)
+        node.isHidden = toppled
+        fallen.isHidden = !toppled
+        // The mask follows the real snow height in every ground column. The tree remains intact.
+        let visible = CGMutablePath()
+        if !falling && !dragging, let pile = pile {
+            let extent = toppled ? Self.height / 2 : Self.halfWidth
+            let left = x - extent - 2
+            let right = x + extent + 2
+            visible.move(to: CGPoint(x: left - x, y: 200))
+            var edge = left
+            while edge < right {
+                let c = pile.col(at: edge + 0.01)
+                let end = min(right, c.map { pile.minX + CGFloat($0 + 1) * Cfg.colW } ?? (edge + Cfg.colW))
+                let surface = c.map { pile.surface($0) - y } ?? 0
+                visible.addLine(to: CGPoint(x: edge - x, y: surface))
+                visible.addLine(to: CGPoint(x: end - x, y: surface))
+                edge = max(edge + 0.01, end)
+            }
+            visible.addLine(to: CGPoint(x: right - x, y: 200))
+            visible.closeSubpath()
+        } else {
+            visible.addRect(CGRect(x: -100, y: -40, width: 200, height: 200))
+        }
+        mask.path = visible
+        // Keep the same bulbs, following the branch fans when the tree lies down.
+        for (i, bulb) in bulbs.enumerated() {
+            let f = CGFloat(i) / 15
+            let point = toppled
+                ? CGPoint(x: -Self.height / 2 + 17 + f * 51, y: 4 + abs(sin(f * .pi * 6)) * (9 - f * 6))
+                : CGPoint(x: sin(f * .pi * 6) * (24 - f * 18), y: 17 + f * 51)
+            bulb.glow.position = point
+            bulb.core.position = point
+            if toppled {
+                if bulb.glow.parent !== fallen { bulb.glow.removeFromParent(); fallen.addChild(bulb.glow) }
+                if bulb.core.parent !== fallen { bulb.core.removeFromParent(); fallen.addChild(bulb.core) }
+            } else {
+                if bulb.glow.parent !== lights { bulb.glow.removeFromParent(); lights.addChild(bulb.glow) }
+                if bulb.core.parent !== lights { bulb.core.removeFromParent(); lights.addChild(bulb.core) }
+            }
+            bulb.glow.isHidden = !lightsOn
+            bulb.core.isHidden = !lightsOn
+        }
+        lights.isHidden = !lightsOn
+    }
+
+    func snowCoverage(at point: CGPoint) -> CGFloat {
+        var covered: CGFloat = 0
+        let probes = [CGPoint.zero, CGPoint(x: -2, y: 0), CGPoint(x: 2, y: 0),
+                      CGPoint(x: 0, y: -2), CGPoint(x: 0, y: 2)]
+        for offset in probes {
+            let probe = CGPoint(x: point.x + offset.x, y: point.y + offset.y)
+            var opacity: CGFloat = 0
+            for patch in caps + frontCaps where !patch.isHidden && patch.alpha > 0 {
+                guard let path = patch.path else { continue }
+                let padding = patch.strokeColor.alphaComponent > 0 ? patch.lineWidth / 2 : 0
+                guard path.boundingBoxOfPath.insetBy(dx: -padding, dy: -padding).contains(probe) else { continue }
+                let outline = patch.strokeColor.alphaComponent > 0
+                    ? path.copy(strokingWithWidth: patch.lineWidth, lineCap: .round, lineJoin: .round, miterLimit: 1)
+                    : path
+                if outline.contains(probe) { opacity = max(opacity, patch.alpha) }
+            }
+            covered += opacity / CGFloat(probes.count)
+        }
+        return covered
+    }
+
+    func twinkleLights(_ time: CGFloat) {
+        for (index, bulb) in bulbs.enumerated() {
+            bulb.twinkle(time, reveal: lightsOn ? 1 : 0)
+            let glow = snowGlows[index]
+            glow.position = bulb.glow.position
+            let cover = lightsOn && !toppled ? snowCoverage(at: bulb.glow.position) : 0
+            // Snow hides the wire and bright core; only a faint diffuse color reaches its surface.
+            glow.alpha = bulb.glow.alpha * cover * 0.22
+            bulb.glow.alpha *= 1 - cover * 0.6
+            bulb.core.alpha *= 1 - cover * 0.85
+        }
+    }
+
+    func hit(_ point: CGPoint) -> Bool {
+        guard !crop.isHidden else { return false }
+        if !falling && !dragging, let pile = pile, let c = pile.col(at: point.x), point.y <= pile.surface(c) { return false }
+        let rect = toppled
+            ? CGRect(x: x - Self.height / 2, y: y, width: Self.height, height: 18)
+            : CGRect(x: x - Self.halfWidth, y: y, width: Self.halfWidth * 2, height: Self.height)
+        return rect.insetBy(dx: -3, dy: -3).contains(point)
+    }
+
+    func canopyY(at worldX: CGFloat) -> CGFloat? {
+        canopyHit(at: worldX)?.height
+    }
+
+}
+
 // MARK: - Flake
 
 @MainActor final class Flake {
@@ -484,6 +899,8 @@ final class SnowScene: SKScene {
     var lastDockStatus = ""
     var lights: [Int: LightString] = [:]
     var lightsOn = UserDefaults.standard.bool(forKey: "fairyLights")   // off by default, remembered between launches
+    var trees: [ChristmasTree] = []
+    var dragTree: ChristmasTree?
     var balls: [Snowball] = []
     weak var activeBall: Snowball?
     var lastMouse = NSEvent.mouseLocation
@@ -512,6 +929,7 @@ final class SnowScene: SKScene {
 
     func resetGround() {
         for b in balls where b.pile === ground { b.drop(vel: .zero) }
+        for tree in trees where tree.pile === ground { tree.drop() }
         ground?.remove()
         ground = Pile(minX: 0, topY: 0, width: size.width, maxH: Cfg.groundPileMax, parent: world)
     }
@@ -524,6 +942,10 @@ final class SnowScene: SKScene {
         ground?.redraw()
         for b in balls { b.node.removeFromParent() }
         balls.removeAll()
+        dragBall = nil
+        dragTree = nil
+        for tree in trees { tree.crop.removeFromParent() }
+        trees.removeAll()
     }
 
     // MARK: Flake pool
@@ -585,6 +1007,7 @@ final class SnowScene: SKScene {
         for b in balls where b.pile === p {
             b.drop(vel: CGVector(dx: fling.dx + rnd(-30, 30), dy: fling.dy + rnd(20, 80)))
         }
+        for tree in trees where tree.pile === p { tree.drop(fling) }
         let total = p.total
         guard total > 0.5 else { p.clear(); return }
         let budget = CGFloat(max(0, Cfg.maxClumps - flakes.count + Cfg.targetFlakes))
@@ -616,7 +1039,11 @@ final class SnowScene: SKScene {
         }
         stepFlakes(dt)
         updateMouseCapture()
-        if let b = dragBall { stepDrag(b, dt) } else { updateRolling() }
+        if let tree = dragTree {
+            tree.x = min(size.width - ChristmasTree.halfWidth, max(ChristmasTree.halfWidth, dragTarget.x + dragOffset.x))
+            tree.y = max(0, dragTarget.y + dragOffset.y)
+        } else if let b = dragBall { stepDrag(b, dt) } else { updateRolling() }
+        stepTrees(dt)
         stepBalls(dt)
         if lightsOn {
             if lights.values.contains(where: { $0.animating(t) }) { updateLights() }   // smooth swing, every frame
@@ -624,6 +1051,125 @@ final class SnowScene: SKScene {
                 for (i, b) in s.bulbs.enumerated() { b.twinkle(t, reveal: s.reveal(i, t)) }
             }
         }
+    }
+
+    // MARK: Christmas trees
+
+    func treeAt(_ point: CGPoint) -> ChristmasTree? {
+        trees.reversed().first { $0.hit(point) }
+    }
+
+    @discardableResult func addChristmasTree() -> Bool {
+        guard let texture = tex else { return false }
+        pollWindows(dt: CGFloat(Cfg.pollInterval))
+        // Height means geometric height, rather than the front-to-back window order.
+        guard let highest = order.filter({ $0.rect.maxY > 0 && $0.rect.maxY <= size.height && $0.rect.maxX > 0 && $0.rect.minX < size.width })
+            .max(by: { $0.rect.maxY < $1.rect.maxY }), let pile = piles[highest.id] else { return false }
+        let margin = ChristmasTree.halfWidth + 5
+        let lo = max(margin, pile.minX + margin)
+        let hi = min(size.width - margin, pile.minX + pile.width - margin)
+        guard hi >= lo else { return false }
+        // Choose uniformly among free columns; a crowded top never causes an overlap.
+        let candidates = (0..<pile.count).map { pile.colX($0) }.filter { x in
+            guard x >= lo && x <= hi else { return false }
+            for c in 0..<pile.count where abs(pile.colX(c) - x) < margin && pile.occ[c] { return false }
+            if trees.contains(where: { abs($0.x - x) < margin + ($0.toppled ? ChristmasTree.height / 2 : ChristmasTree.halfWidth) && abs($0.y - pile.topY) < ChristmasTree.height }) { return false }
+            if balls.contains(where: { abs($0.x - x) < margin + $0.r && abs($0.y - pile.topY) < ChristmasTree.height + $0.r }) { return false }
+            return true
+        }
+        guard let x = candidates.randomElement() else { return false }
+        let tree = ChristmasTree(texture: texture)
+        tree.x = x
+        tree.y = pile.topY
+        tree.pile = pile
+        tree.layout()
+        world.addChild(tree.crop)
+        trees.append(tree)
+        return true
+    }
+
+    func treeLanding(x: CGFloat, from: CGFloat, to: CGFloat) -> Pile? {
+        let surfaces = Array(piles.values) + [dockPile, ground].compactMap { $0 }
+        return surfaces.filter { pile in
+            guard let c = pile.col(at: x), pile === ground || !pile.occ[c] else { return false }
+            return from >= pile.topY - 0.5 && to <= pile.topY
+        }.max { $0.topY < $1.topY }
+    }
+
+    func stepTrees(_ dt: CGFloat) {
+        for tree in trees {
+            if tree.falling {
+                let previous = tree.y
+                tree.velocity.dy -= Cfg.gravity * dt
+                tree.x = min(size.width - ChristmasTree.halfWidth, max(ChristmasTree.halfWidth, tree.x + tree.velocity.dx * dt))
+                tree.y += tree.velocity.dy * dt
+                tree.fallPeak = max(tree.fallPeak, tree.y)
+                if tree.velocity.dy <= 0, let pile = treeLanding(x: tree.x, from: previous, to: tree.y) {
+                    tree.toppled = pile === ground && tree.fallPeak - pile.topY >= ChristmasTree.height * 2
+                    if tree.toppled {
+                        tree.x = min(size.width - ChristmasTree.height / 2, max(ChristmasTree.height / 2, tree.x))
+                    }
+                    tree.y = pile.topY
+                    tree.pile = pile
+                    tree.falling = false
+                    tree.velocity = .zero
+                }
+            } else if !tree.dragging {
+                if let pile = tree.pile, let c = pile.col(at: tree.x) {
+                    tree.y = pile.topY
+                    tree.crop.isHidden = pile !== ground && pile.occ[c]
+                } else { tree.drop() }
+            }
+            if tree.dragging || tree.falling { tree.crop.isHidden = false }
+            tree.layout()
+            tree.twinkleLights(t)
+        }
+    }
+
+    /// Intercept actual falling flakes, so pause and snow intensity also govern coating and burial.
+    func catchTreeSnow(_ flake: Flake, x: CGFloat, from: CGFloat, to: CGFloat) -> Bool {
+        guard !flake.isClump else { return false } // shed snow must reach the supporting surface
+        // Independent tree depth gives every visible branch tier an equal chance of catching snow.
+        // Window foreground/background classification must not starve the front of the tree.
+        let front = flake.inFront || sin(flake.phase * 13.7) > -0.35
+        let depth = front ? Int(abs(flake.phase * 37.3)) % 3 : nil
+        var hit: ChristmasTree?
+        var hitY: CGFloat = -.greatestFiniteMagnitude
+        for tree in trees where !tree.dragging && !tree.falling && !tree.toppled && !tree.crop.isHidden {
+            let height: CGFloat
+            guard let impact = tree.snowImpact(at: x, from: from, to: to, inFront: front, depthTier: depth) else { continue }
+            height = impact.height
+            // A window in front of the tree blocks flakes and tree interaction equally.
+            let point = CGPoint(x: x, y: height)
+            if let support = tree.pile, let index = order.firstIndex(where: { piles[$0.id] === support }),
+               order.prefix(index).contains(where: { $0.rect.contains(point) }) { continue }
+            if height > hitY { hit = tree; hitY = height }
+        }
+        guard let tree = hit else { return false }
+        guard let impact = tree.snowImpact(at: x, from: from, to: to, inFront: front, depthTier: depth) else { return false }
+        let tier = impact.tier
+        let sample = impact.sample
+        tree.accumulateSnow(tier: tier, sample: sample, amount: flake.size * 0.3)
+        let right = x >= tree.x
+        if tree.branchSnow[tier][sample] + tree.frontSnow[tier][sample] >= 3.6 || tree.sideLoad(tier: tier, right: right) >= 9 {
+            let middle = ChristmasTree.snowSamples / 2
+            var shed: CGFloat = 0
+            for index in 0..<ChristmasTree.snowSamples where right ? index >= middle : index <= middle {
+                let amount = tree.branchSnow[tier][index] * 0.8
+                tree.branchSnow[tier][index] -= amount
+                let frontAmount = tree.frontSnow[tier][index] * 0.8
+                tree.frontSnow[tier][index] -= frontAmount
+                shed += amount + frontAmount
+            }
+            // Start at the struck branch, inside its supporting window, so the snow lands below it.
+            let count = max(2, Int(ceil(shed / 0.8)))
+            for _ in 0..<count where flakes.count < Cfg.targetFlakes + Cfg.maxClumps {
+                spawnClump(at: CGPoint(x: x + rnd(-1, 1), y: impact.height - 2),
+                           vel: CGVector(dx: (right ? 1 : -1) * rnd(3, 12), dy: -35), sourceID: -4)
+            }
+        }
+        tree.updateSnow()
+        return true
     }
 
     // MARK: Fairy lights
@@ -672,7 +1218,7 @@ final class SnowScene: SKScene {
     /// does it catch clicks, so you can grab the ball without clicking the window underneath.
     func updateMouseCapture() {
         guard let w = view?.window else { return }
-        let capture = dragBall != nil || ballAt(NSEvent.mouseLocation) != nil
+        let capture = dragTree != nil || treeAt(NSEvent.mouseLocation) != nil || dragBall != nil || ballAt(NSEvent.mouseLocation) != nil
         if w.ignoresMouseEvents == capture { w.ignoresMouseEvents = !capture }
     }
 
@@ -703,6 +1249,22 @@ final class SnowScene: SKScene {
 
     override func mouseDown(with event: NSEvent) {
         let m = event.location(in: self)
+        if let tree = treeAt(m) {
+            if event.clickCount == 2 {
+                tree.lightsOn.toggle()
+                return
+            }
+            tree.dragging = true
+            tree.falling = false
+            tree.pile = nil
+            tree.toppled = false
+            tree.crop.zPosition = 8
+            dragTree = tree
+            activeBall = nil
+            dragOffset = CGPoint(x: tree.x - m.x, y: tree.y - m.y)
+            dragTarget = m
+            return
+        }
         guard let b = ballAt(m) else { return }
         // Anything stacked on top of the grabbed ball tumbles off
         var a = above(b)
@@ -727,6 +1289,15 @@ final class SnowScene: SKScene {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if let tree = dragTree {
+            dragTarget = event.location(in: self)
+            tree.x = min(size.width - ChristmasTree.halfWidth, max(ChristmasTree.halfWidth, dragTarget.x + dragOffset.x))
+            tree.y = max(0, dragTarget.y + dragOffset.y)
+            tree.crop.zPosition = 6.6
+            tree.drop()
+            dragTree = nil
+            return
+        }
         guard let b = dragBall else { return }
         dragBall = nil
         b.dragging = false
@@ -1243,8 +1814,10 @@ final class SnowScene: SKScene {
 
             var gone = false
             if p.y < prevY {
+                gone = catchTreeSnow(f, x: p.x, from: prevY, to: p.y)
+
                 // The Dock is always in front of every window, so check it first
-                if let d = dockPile, let c = d.col(at: p.x),
+                if !gone, let d = dockPile, let c = d.col(at: p.x),
                    !(f.isClump && f.ignoreID == SnowScene.dockID && t < f.ignoreUntil) {
                     let s = d.surface(c)
                     if prevY >= s && p.y < s {
@@ -1396,6 +1969,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lightsItem.state = scene.lightsOn ? .on : .off
         menu.addItem(lightsItem)
 
+        let tree = NSMenuItem(title: "Christmas Tree 🎄", action: #selector(addChristmasTree), keyEquivalent: "t")
+        tree.target = self
+        menu.addItem(tree)
+
         let clear = NSMenuItem(title: "Clear Snow", action: #selector(clearSnow), keyEquivalent: "c")
         clear.target = self
         menu.addItem(clear)
@@ -1425,6 +2002,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for it in amountItems { it.state = (it === sender) ? .on : .off }
     }
 
+    @objc func addChristmasTree() {
+        if !scene.addChristmasTree() { NSSound.beep() }
+    }
+
     @objc func clearSnow() { scene.clearAll() }
 
     /// A small how-to-play note: the app has no window or Dock icon, so this is where people learn the tricks
@@ -1439,6 +2020,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         🖐️  Carry it: hold the left mouse button on a snowball and drag
         ⛄  Build a snowman: stack three snowballs
         🪟  Make snow fly: drag a window
+        🎄  Add a tree: ❄︎ menu → Christmas Tree; drag to move, double-click for lights
         ✨  Hang fairy lights: ❄︎ menu → Fairy Lights
 
         Find everything under the ❄︎ in your menu bar. To get snow on the Dock too, allow this app in System Settings → Privacy & Security → Accessibility.
