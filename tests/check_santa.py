@@ -112,6 +112,7 @@ let fixedY = snowy.y
 for c in 0..<ground.count where abs(ground.colX(c) - x) < 40 {
     ground.h[c] = min(ground.caps[c], ground.h[c] + 9)
 }
+ground.dirty = true // notify cached surface geometry after changing fixture heights
 scene.presents = [snowy]
 scene.stepSanta(0)
 assert(snowy.y == fixedY)

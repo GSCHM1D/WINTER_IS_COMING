@@ -11,7 +11,10 @@ import SpriteKit
 // MARK: - Settings (feel free to tweak)
 
 enum Cfg {
-    static var targetFlakes = 260            // number of flakes falling at the same time
+    static var targetFlakes: Int = {
+        let stored = UserDefaults.standard.object(forKey: "snowAmount") as? Int ?? 260
+        return [0, 120, 260, 500].contains(stored) ? stored : 260
+    }() // number of ambient flakes; zero stops only live snowfall
     static let colW: CGFloat = 3             // width of one column of the snow height map (px)
     static let windowPileMax: CGFloat = 16   // max snow height on top of a window
     static let groundPileMax: CGFloat = 34   // max snow height at the bottom of the screen
@@ -203,10 +206,13 @@ let layers: [Layer] = [
     }
 
     func layout() {
-        node.position = CGPoint(x: x, y: y)
+        let point = CGPoint(x: x, y: y)
+        if abs(node.position.x - x) > 0.0001 || abs(node.position.y - y) > 0.0001 { node.position = point }
         let d = CGSize(width: r * 2, height: r * 2)
-        body.size = d
-        specks.size = d
+        if abs(body.size.width - d.width) > 0.0001 {
+            body.size = d
+            specks.size = d
+        }
     }
 
     func drop(vel v: CGVector) {
@@ -216,6 +222,15 @@ let layers: [Layer] = [
         below = nil
         vel = v
     }
+}
+
+/// Geometry is rebuilt only after the object or its supporting snow actually changes.
+struct SurfaceLayoutStamp: Equatable {
+    let x: CGFloat
+    let y: CGFloat
+    let pile: ObjectIdentifier?
+    let revision: UInt64
+    let state: Int
 }
 
 // MARK: - Christmas tree
@@ -232,6 +247,11 @@ let layers: [Layer] = [
     var bulbs: [Bulb] = []
     var caps: [SKShapeNode] = []
     var snowGlows: [SKSpriteNode] = []
+    private var layoutStamp: SurfaceLayoutStamp?
+    private var cachedSnowCoverage: [CGFloat] = []
+    private var coverageDirty = true
+    private var coverageToppled = false
+    private var lastLightsOn: Bool?
     var x: CGFloat = 0
     var y: CGFloat = 0
     weak var pile: Pile?
@@ -450,6 +470,7 @@ let layers: [Layer] = [
     }
 
     func updateSnow() {
+        coverageDirty = true
         for tier in 0..<3 {
             let width = CGFloat(25 - tier * 6)
             let step = 2 * width / CGFloat(Self.snowSamples - 1)
@@ -538,6 +559,10 @@ let layers: [Layer] = [
     }
 
     func layout() {
+        let stamp = SurfaceLayoutStamp(x: x, y: y, pile: pile.map { ObjectIdentifier($0) },
+            revision: pile?.revision ?? 0, state: (toppled ? 1 : 0) + (lightsOn ? 2 : 0) + (falling ? 4 : 0) + (dragging ? 8 : 0))
+        guard stamp != layoutStamp else { return }
+        layoutStamp = stamp
         crop.position = CGPoint(x: x, y: y)
         node.isHidden = toppled
         fallen.isHidden = !toppled
@@ -606,11 +631,26 @@ let layers: [Layer] = [
     }
 
     func twinkleLights(_ time: CGFloat) {
+        guard !crop.isHidden else { return }
+        if !lightsOn {
+            if lastLightsOn != false {
+                for bulb in bulbs { bulb.twinkle(time, reveal: 0) }
+                for glow in snowGlows { glow.alpha = 0 }
+            }
+            lastLightsOn = false
+            return
+        }
+        lastLightsOn = true
+        if lightsOn && (coverageDirty || coverageToppled != toppled || cachedSnowCoverage.count != bulbs.count) {
+            cachedSnowCoverage = bulbs.map { toppled ? 0 : snowCoverage(at: $0.glow.position) }
+            coverageDirty = false
+            coverageToppled = toppled
+        }
         for (index, bulb) in bulbs.enumerated() {
             bulb.twinkle(time, reveal: lightsOn ? 1 : 0)
             let glow = snowGlows[index]
             glow.position = bulb.glow.position
-            let cover = lightsOn && !toppled ? snowCoverage(at: bulb.glow.position) : 0
+            let cover = lightsOn && !toppled ? cachedSnowCoverage[index] : 0
             // Snow hides the wire and bright core; only a faint diffuse color reaches its surface.
             glow.alpha = bulb.glow.alpha * cover * 0.22
             bulb.glow.alpha *= 1 - cover * 0.6
@@ -664,7 +704,10 @@ let layers: [Layer] = [
     var occ: [Bool]              // whether this column is hidden behind a window in front
     let body = SKShapeNode()
     let shade = SKShapeNode()
-    var dirty = false
+    private(set) var revision: UInt64 = 0
+    var dirty = false {
+        didSet { if dirty { revision &+= 1 } }
+    }
 
     init(minX: CGFloat, topY: CGFloat, width: CGFloat, maxH: CGFloat, cornerRadius: CGFloat = 0, parent: SKNode) {
         self.minX = minX
@@ -728,6 +771,7 @@ let layers: [Layer] = [
             let d = h[i] - h[i + 1]
             if abs(d) > 1.0 {
                 let m = (abs(d) - 1.0) * 0.3 * (d > 0 ? 1 : -1)
+                guard abs(m) > 0.02 else { continue }
                 h[i] = max(0, min(caps[i], h[i] - m))
                 h[i + 1] = max(0, min(caps[i + 1], h[i + 1] + m))
                 if abs(m) > 0.02 { moved = true }
@@ -750,13 +794,23 @@ let layers: [Layer] = [
             return
         }
         let p = CGMutablePath()
-        p.move(to: CGPoint(x: minX, y: topY - cornerRadius))
-        for c in 0..<count { p.addLine(to: CGPoint(x: colX(c), y: surface(c))) }
-        p.addLine(to: CGPoint(x: minX + width, y: topY - cornerRadius))
-        if cornerRadius > 0 {
-            for c in (0..<count).reversed() { p.addLine(to: CGPoint(x: colX(c), y: topY - cornerDrop(c))) }
+        var column = 0
+        // Keep the hidden height samples intact; draw independent visible spans instead.
+        while column < count {
+            if occ[column] { column += 1; continue }
+            let first = column
+            while column < count && !occ[column] { column += 1 }
+            let last = column - 1
+            let left = minX + CGFloat(first) * Cfg.colW
+            let right = min(minX + width, minX + CGFloat(column) * Cfg.colW)
+            p.move(to: CGPoint(x: left, y: topY - (first == 0 ? cornerRadius : cornerDrop(first))))
+            for c in first...last { p.addLine(to: CGPoint(x: colX(c), y: surface(c))) }
+            p.addLine(to: CGPoint(x: right, y: topY - (column == count ? cornerRadius : cornerDrop(last))))
+            if cornerRadius > 0 {
+                for c in (first...last).reversed() { p.addLine(to: CGPoint(x: colX(c), y: topY - cornerDrop(c))) }
+            }
+            p.closeSubpath()
         }
-        p.closeSubpath()
         body.path = p
         shade.path = p
     }
@@ -967,6 +1021,7 @@ let layers: [Layer] = [
     weak var claimedBy: PlayingChild?
     let lid = SKNode()
     let surprise = SKNode()
+    private var maskStamp: SurfaceLayoutStamp?
 
     init(at point: CGPoint, velocity: CGVector, size: CGSize, color: NSColor) {
         self.size = size
@@ -1043,9 +1098,13 @@ let layers: [Layer] = [
     }
 
     func layout(time: CGFloat) {
-        crop.position = CGPoint(x: x, y: y)
         let elapsed = time - settledAt
-        body.zRotation = falling ? angle : restingAngle + 0.12 * exp(-elapsed * 8) * sin(elapsed * 18)
+        let rotation = falling ? angle : restingAngle + (elapsed < 1 ? 0.12 * exp(-elapsed * 8) * sin(elapsed * 18) : 0)
+        if abs(body.zRotation - rotation) > 0.000001 { body.zRotation = rotation }
+        let stamp = SurfaceLayoutStamp(x: x, y: y, pile: pile.map { ObjectIdentifier($0) }, revision: pile?.revision ?? 0, state: falling ? 1 : 0)
+        guard stamp != maskStamp else { return }
+        maskStamp = stamp
+        crop.position = CGPoint(x: x, y: y)
         let visible = CGMutablePath()
         if !falling, let pile = pile {
             let extent = max(size.width, size.height) + 8
@@ -1338,11 +1397,13 @@ let layers: [Layer] = [
         redraw(time: 0)
     }
 
-    func grow(_ dt: CGFloat, amount: Int, time: CGFloat) {
+    func grow(_ dt: CGFloat, amount: Int, time: CGFloat, maxLength: CGFloat = .greatestFiniteMagnitude) {
         age += dt
         // A wet patch forms first, then slowly freezes into a round-ended taper.
-        if age > 1.5 { length = min(target, length + dt * (0.65 + CGFloat(amount) * 0.5)) }
-        redraw(time: time)
+        let oldLength = length
+        if age > 1.5 { length = min(target, max(0, maxLength), length + dt * (0.65 + CGFloat(amount) * 0.5)) }
+        if length != oldLength || age <= 2.1 { redraw(time: time) }
+        else { wet.alpha = 0.80 + 0.08 * sin(time * 1.2 + phase) }
     }
 
     func redraw(time: CGFloat) {
@@ -1680,10 +1741,15 @@ final class SnowScene: SKScene {
     var tex: SKTexture?
     var lastT: TimeInterval = 0
     var pollAcc: CGFloat = 0
+    private var activityMouse = NSEvent.mouseLocation
+    private var interactiveUntil: CGFloat = 0
+    private var cadenceAcc: CGFloat = 1
+    private(set) var windowSnapshotRevision: UInt64 = 0
+    private var occlusionNeedsRefresh = false
     var t: CGFloat = 0
     let myPID = getpid()
     let world = SKNode()
-    let dockTracker = DockTracker()
+    lazy var dockTracker = DockTracker()
     var dockPile: Pile?
     var dockRect: CGRect?
     var dockAcc: CGFloat = 1
@@ -1731,6 +1797,7 @@ final class SnowScene: SKScene {
         for shard in iceShards where shard.pile === ground { shard.drop() }
         ground?.remove()
         ground = Pile(minX: 0, topY: 0, width: size.width, maxH: Cfg.groundPileMax, parent: world)
+        occlusionNeedsRefresh = true
     }
 
     func clearAll() {
@@ -1840,11 +1907,22 @@ final class SnowScene: SKScene {
 
     override func update(_ currentTime: TimeInterval) {
         if lastT == 0 { lastT = currentTime }
-        let dt = CGFloat(min(currentTime - lastT, 1.0 / 20.0))
+        let dt = CGFloat(min(currentTime - lastT, 1.0 / 10.0))
         lastT = currentTime
         t += dt
+        let mouse = NSEvent.mouseLocation
+        if mouse != activityMouse { activityMouse = mouse; interactiveUntil = t + 0.35; cadenceAcc = 1 }
+        cadenceAcc += dt
+        if cadenceAcc >= 0.5 {
+            if let view = view {
+                let rate = desiredFrameRate
+                if view.preferredFramesPerSecond != rate { view.preferredFramesPerSecond = rate }
+            }
+            cadenceAcc = 0
+        }
         pollAcc += dt
-        if Double(pollAcc) >= Cfg.pollInterval {
+        let pollInterval = t < interactiveUntil || dragBall != nil || dragTree != nil ? Cfg.pollInterval : 0.1
+        if Double(pollAcc) >= pollInterval {
             pollWindows(dt: pollAcc)
             pollAcc = 0
         }
@@ -1859,12 +1937,39 @@ final class SnowScene: SKScene {
         stepSanta(dt)
         stepIce(dt)
         stepChildren(dt)
+        redrawPiles()
         if lightsOn {
             if lights.values.contains(where: { $0.animating(t) }) { updateLights() }   // smooth swing, every frame
             for s in lights.values {
                 for (i, b) in s.bulbs.enumerated() { b.twinkle(t, reveal: s.reveal(i, t)) }
             }
         }
+    }
+
+    var desiredFrameRate: Int {
+        if dragBall != nil || dragTree != nil { return 60 }
+        if t < interactiveUntil { return ballAt(activityMouse) != nil || activeBall != nil ? 60 : 30 }
+        let animated = Cfg.targetFlakes > 0 || !flakes.isEmpty || flight != nil ||
+            !childSnowballs.isEmpty || playingChildren.contains { !$0.node.isHidden } || !iceShards.isEmpty ||
+            icicles.contains { !$0.node.isHidden } ||
+            (lightsOn && lights.values.contains { $0.bulbs.contains { !$0.core.isHidden } }) ||
+            trees.contains { (!$0.crop.isHidden && $0.lightsOn) || $0.falling } ||
+            balls.contains { $0.falling } || presents.contains { $0.falling || (!$0.crop.isHidden && t - $0.settledAt < 1) }
+        return animated ? 30 : 15
+    }
+
+    func setSnowAmount(_ count: Int) {
+        Cfg.targetFlakes = max(0, count)
+        UserDefaults.standard.set(Cfg.targetFlakes, forKey: "snowAmount")
+        let ambient = flakes.indices.filter { !flakes[$0].isClump }
+        for index in ambient.dropFirst(Cfg.targetFlakes).reversed() { recycle(at: index) }
+        cadenceAcc = 1
+    }
+
+    func redrawPiles() {
+        for pile in piles.values where pile.dirty { pile.redraw() }
+        if let dock = dockPile, dock.dirty { dock.redraw() }
+        if let ground = ground, ground.dirty { ground.redraw() }
     }
 
     // MARK: Snowball fights
@@ -2207,6 +2312,7 @@ final class SnowScene: SKScene {
     }
 
     func stepIce(_ dt: CGFloat) {
+        guard icicleAmount > 0 || !icicles.isEmpty || !iceShards.isEmpty || !iceRims.isEmpty else { return }
         updateIceRims()
         if icicleAmount > 0 && t >= nextIceAt {
             let candidates = order.enumerated().filter { index, item in
@@ -2252,11 +2358,7 @@ final class SnowScene: SKScene {
             icicle.node.isHidden = icePointHidden(top, windowIndex: index) || icePointHidden(bottom, windowIndex: index)
             icicle.node.zPosition = 4.5 // hang beneath the opaque snow along the top edge
             if icicleAmount > 0 {
-                icicle.grow(dt, amount: icicleAmount, time: t)
-                if icicle.length > rect.height - 8 {
-                    icicle.length = max(0, rect.height - 8)
-                    icicle.redraw(time: t)
-                }
+                icicle.grow(dt, amount: icicleAmount, time: t, maxLength: rect.height - 8)
             }
         }
         iceShards.removeAll { shard in
@@ -2333,6 +2435,7 @@ final class SnowScene: SKScene {
     }
 
     func stepSanta(_ dt: CGFloat) {
+        guard santaOn || flight != nil || !presents.isEmpty else { return }
         if santaOn {
             if flight == nil && t >= nextSantaAt && t - lastSantaAt >= 10 {
                 let visitor = SantaFlight(size: size, time: t)
@@ -2366,7 +2469,7 @@ final class SnowScene: SKScene {
                 }
             } else if let pile = gift.pile, let c = pile.col(at: gift.x) {
                 gift.y = pile.topY + gift.landingOffset
-                gift.crop.isHidden = pile !== ground && pile.occ[c]
+                gift.crop.isHidden = pile.occ[c]
             } else { gift.drop() }
             gift.layout(time: t)
         }
@@ -2437,7 +2540,7 @@ final class SnowScene: SKScene {
             } else if !tree.dragging {
                 if let pile = tree.pile, let c = pile.col(at: tree.x) {
                     tree.y = pile.topY
-                    tree.crop.isHidden = pile !== ground && pile.occ[c]
+                    tree.crop.isHidden = pile.occ[c]
                 } else { tree.drop() }
             }
             if tree.dragging || tree.falling { tree.crop.isHidden = false }
@@ -2890,7 +2993,9 @@ final class SnowScene: SKScene {
                 } else {
                     b.x = under.x
                     b.y = under.y + under.r + b.r * 0.82   // sits slightly sunk into the ball below
-                    b.node.isHidden = under.node.isHidden
+                    let support = base(of: b)
+                    if let pile = support.pile, let c = pile.col(at: support.x) { b.node.isHidden = pile.occ[c] }
+                    else { b.node.isHidden = under.node.isHidden }
                 }
             } else if let p = b.pile {
                 if let c = p.col(at: b.x) {
@@ -2975,7 +3080,8 @@ final class SnowScene: SKScene {
     func pollWindows(dt: CGFloat) {
         let H = size.height
         var newOrder: [(id: Int, rect: CGRect)] = []
-        if let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return }
+        do {
             for w in info {
                 guard let layerN = w[kCGWindowLayer as String] as? NSNumber, layerN.intValue == 0,
                       let pidN = w[kCGWindowOwnerPID as String] as? NSNumber, pidN.int32Value != myPID,
@@ -2989,6 +3095,19 @@ final class SnowScene: SKScene {
             }
         }
 
+        applyWindowSnapshot(newOrder, dt: dt)
+        dockAcc += dt
+        if dockAcc >= 0.5 { dockAcc = 0; updateDock() }
+        redrawPiles()
+    }
+
+    func applyWindowSnapshot(_ newOrder: [(id: Int, rect: CGRect)], dt: CGFloat) {
+        let unchanged = newOrder.count == order.count && zip(newOrder, order).allSatisfy { a, b in a.id == b.id && a.rect == b.rect }
+        guard !unchanged else {
+            if occlusionNeedsRefresh { computeOcclusion(); occlusionNeedsRefresh = false }
+            return
+        }
+        windowSnapshotRevision &+= 1
         // Closed / minimized windows: their snow just falls
         let alive = Set(newOrder.map { $0.id })
         for (id, pile) in piles where !alive.contains(id) {
@@ -3019,19 +3138,9 @@ final class SnowScene: SKScene {
             lastRect[id] = r
         }
         order = newOrder
-
-        // The Dock rarely changes; checking every 0.5 s is enough
-        dockAcc += dt
-        if dockAcc >= 0.5 {
-            dockAcc = 0
-            updateDock()
-        }
-
         computeOcclusion()
+        occlusionNeedsRefresh = false
         updateLights()
-        for p in piles.values { p.redraw() }
-        dockPile?.redraw()
-        ground?.redraw()
     }
 
     func updateDock() {
@@ -3092,7 +3201,6 @@ final class SnowScene: SKScene {
                 }
                 if o != p.occ[c] {
                     p.occ[c] = o
-                    if o { p.h[c] = 0 }
                     p.dirty = true
                 }
             }
@@ -3104,7 +3212,6 @@ final class SnowScene: SKScene {
                 for item in order where item.rect.contains(pt) { o = true; break }
                 if o != g.occ[c] {
                     g.occ[c] = o
-                    if o { g.h[c] = 0 }
                     g.dirty = true
                 }
             }
@@ -3229,7 +3336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let view = OverlaySKView(frame: NSRect(origin: .zero, size: screen.frame.size))
         view.allowsTransparency = true
-        view.preferredFramesPerSecond = 60
+        view.preferredFramesPerSecond = 30
         view.ignoresSiblingOrder = true
         scene = SnowScene(size: screen.frame.size)
         scene.scaleMode = .resizeFill
@@ -3261,7 +3368,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Safety net: every 2 seconds, if the snow should be falling but rendering is still stopped
         // (a missed wake-up notification, a display that came back differently...), start it again.
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.checkRendering() }
+        let recoveryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.checkRendering() }
+        recoveryTimer.tolerance = 0.4
     }
 
     var skView: SKView? { window.contentView as? SKView }
@@ -3313,7 +3421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let amount = NSMenuItem(title: "Snow Amount", action: nil, keyEquivalent: "")
         let sub = NSMenu()
-        for (title, n) in [("Light", 120), ("Medium", 260), ("Heavy", 500)] {
+        for (title, n) in [("Off", 0), ("Light", 120), ("Medium", 260), ("Heavy", 500)] {
             let it = NSMenuItem(title: title, action: #selector(setAmount(_:)), keyEquivalent: "")
             it.target = self
             it.tag = n
@@ -3383,7 +3491,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func setAmount(_ sender: NSMenuItem) {
-        Cfg.targetFlakes = sender.tag
+        scene.setSnowAmount(sender.tag)
         for it in amountItems { it.state = (it === sender) ? .on : .off }
     }
 
@@ -3415,6 +3523,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = """
         It's snowing on your desktop! Here's what you can do:
 
+        🌨️  Stop live snowfall: Snow Amount → Off (everything else keeps playing)
         ⚪  Roll a snowball: slide your mouse sideways over snow
         🎳  Push it: roll one snowball into another
         🖐️  Carry it: hold the left mouse button on a snowball and drag

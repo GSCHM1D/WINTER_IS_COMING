@@ -136,6 +136,7 @@ lightTree.layout()
 lightTree.twinkleLights(1)
 let bulb = lightTree.bulbs[5]
 let originalCore = bulb.core.alpha
+lightTree.updateSnow() // invalidate the cached coating before placing the coverage fixture
 let patch = lightTree.frontCaps[0]
 patch.isHidden = false
 patch.alpha = 1
